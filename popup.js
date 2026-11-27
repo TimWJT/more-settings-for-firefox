@@ -117,15 +117,18 @@ function sitePanel() {
       // Only ask for a reload when something on this page can't change without one.
       const reload = paused !== startPaused && await reloadNeeded(!paused);
       siteReload.show(!reload ? '' : paused ? 'Reload to finish turning it off.' : 'Reload to finish turning it on.');
-      list.hidden = paused !== startPaused;
+      if (paused !== startPaused || paused) list.hidden = true;
+      else refreshActivity();
       btn.disabled = false;
     },
   }, text, h('span', { class: 'knob', 'aria-hidden': 'true' }));
 
-  (async () => {
+  async function refreshActivity() {
+    list.replaceChildren();
     if (paused) { list.hidden = true; return; }
+    list.hidden = false;
     const key = `act${tab.id}`;
-    const act = (await browser.storage.session.get(key))[key];
+    const act = (await browser.storage.session.get(key).catch(() => ({})))[key];
     if (act?.page && act.page === tab.url) {
       const open = h('button', {
         type: 'button', class: 'btn secondary small',
@@ -141,7 +144,8 @@ function sitePanel() {
     if (onList(Object.keys(current.popupSites))) list.append(activityRow('✓', 'Pop-up remover is on', 'Cookie boxes and sign-up pop-ups are hidden here.'));
     if (onList(current.chromeSites)) list.append(activityRow('✓', 'Pretending to be Chrome', 'This site is told your browser is Chrome.'));
     if (!list.children.length) list.append(h('p', { class: 'nothing' }, 'Nothing changed on this page.'));
-  })();
+  }
+  refreshActivity();
 
   const top = h('section', { class: 'site', 'aria-label': 'This site' },
     h('p', { class: 'site-name' }, paused ? matchOf(current.pausedSites) : host),
@@ -179,6 +183,7 @@ function sitePanel() {
     set: async (on) => {
       await setLevel(on ? (all.input.checked ? 'all' : 'popups') : null);
       all.input.disabled = !on;
+      refreshActivity();
       if (on) hideNow();
       else undo();
     },
@@ -223,6 +228,7 @@ function sitePanel() {
           if (on) sites.push(host);
           current.chromeSites = sites;
           await browser.runtime.sendMessage({ type: 'saveSites', changes: { chromeSites: sites } });
+          refreshActivity();
           chromeReload.show(on === startChrome ? '' : on ? 'Reload to open it as Chrome.' : 'Reload to open it as Firefox again.');
         },
       }),
@@ -269,7 +275,9 @@ function privacyPanel() {
       switchRow({ key: 'webrtcProtect', label: 'Hide your local IP', hint: 'Video-call tech (WebRTC) can\'t show sites your home network address' }),
       controlNote(p.network.webRTCIPHandlingPolicy),
       switchRow({ key: 'blockPing', label: 'Block click pings', hint: 'Links can\'t quietly report each click to the site' }),
-      controlNote(p.websites.hyperlinkAuditingEnabled)),
+      controlNote(p.websites.hyperlinkAuditingEnabled),
+      switchRow({ key: 'blockPrefetch', label: 'Stop background preloading', hint: 'Firefox won\'t connect to links you haven\'t clicked yet' }),
+      controlNote(p.network.networkPredictionEnabled)),
     card('Fingerprinting',
       switchRow({ key: 'resistFingerprinting', label: 'Strong protection', tag: 'can break sites', hint: 'Sites see UTC time, light mode and a standard window size, so you look like everyone else' }),
       controlNote(p.websites.resistFingerprinting)),
@@ -491,8 +499,8 @@ async function checkAccess() {
 
 (async () => {
   [current, [tab]] = await Promise.all([
-    browser.storage.local.get(MSF_DEFAULTS),
-    browser.tabs.query({ active: true, currentWindow: true }),
+    browser.storage.local.get(MSF_DEFAULTS).catch(() => ({ ...MSF_DEFAULTS })),
+    browser.tabs.query({ active: true, currentWindow: true }).catch(() => []),
   ]);
   try {
     const u = new URL(tab.url);

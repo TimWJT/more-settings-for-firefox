@@ -20,6 +20,7 @@
   let lastUserAction = 0;
   let observer = null;
   let timer = 0;
+  let bootTimers = [];
   let bodyText = 0;   // page text length, measured once per scan
   const changes = []; // [element, property, old value, old priority] for undo
 
@@ -54,36 +55,32 @@
     return bodyText > 500 && own > bodyText * 0.5;
   }
 
-  function check(el) {
-    if (!(el instanceof HTMLElement) || el === document.body || el === document.documentElement) return;
-    if (el.hasAttribute('data-msf')) return;
+  function decide(el) {
+    if (!(el instanceof HTMLElement) || el === document.body || el === document.documentElement) return null;
+    if (el.hasAttribute('data-msf')) return null;
     // Fast skip (measured: a full scan of a 24,000-element page went from ~250 ms to a few ms).
     // offsetParent is null only for fixed elements, hidden ones and body/html, so every other element
     // can't be a floating box. Sticky elements do have an offsetParent, so "all" mode checks everything.
     if (level !== 'all') {
-      if (el.offsetParent !== null) return;
+      if (el.offsetParent !== null) return null;
       const p = el.parentElement;
-      if (p && p !== document.body && p !== document.documentElement && p.offsetParent === null) return;  // inside a hidden part
+      if (p && p !== document.body && p !== document.documentElement && p.offsetParent === null) return null;  // inside a hidden part
     }
     const cs = getComputedStyle(el);
-    if (cs.position !== 'fixed' && cs.position !== 'sticky') return;
-    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return;
-    if (document.fullscreenElement && (el.contains(document.fullscreenElement) || document.fullscreenElement.contains(el))) return;
+    if (cs.position !== 'fixed' && cs.position !== 'sticky') return null;
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return null;
+    if (document.fullscreenElement && (el.contains(document.fullscreenElement) || document.fullscreenElement.contains(el))) return null;
     // Something that appeared soon after you clicked or typed is probably a menu or dialog you opened.
-    if (Date.now() - lastUserAction < 4000) return;
+    if (Date.now() - lastUserAction < 4000) return null;
 
     const r = el.getBoundingClientRect();
     const area = visibleArea(r);
-    if (!area) return;
+    if (!area) return null;
 
     if (cs.position === 'sticky') {
-      if (level === 'all') {
-        setStyle(el, 'position', 'static');
-        el.setAttribute('data-msf', 'unstuck');
-      }
-      return;
+      return level === 'all' ? 'static' : null;
     }
-    if (isPageUi(el)) return;
+    if (isPageUi(el)) return null;
 
     const name = `${el.id} ${el.className} ${el.getAttribute('role') || ''} ${el.getAttribute('aria-label') || ''}`;
     // A slim bar along the top is usually the site's header, which often has a Subscribe or Sign up link.
@@ -99,13 +96,24 @@
     const bannerShape = r.width >= innerWidth * 0.5 || Math.abs((r.left + r.right) / 2 - innerWidth / 2) < innerWidth * 0.15;
 
     if (big ? (backdrop || strong || GENERIC.test(name)) : (strong && bannerShape)) {
-      hide(el);
+      return 'hide';
     } else if (level === 'all') {
-      if (header && r.height < innerHeight * 0.3) {
+      return (header && r.height < innerHeight * 0.3) ? 'absolute' : 'hide';
+    }
+    return null;
+  }
+
+  function applyActions(actions) {
+    for (const [el, act] of actions) {
+      if (el.hasAttribute('data-msf')) continue;
+      if (act === 'hide') {
+        hide(el);
+      } else if (act === 'static') {
+        setStyle(el, 'position', 'static');
+        el.setAttribute('data-msf', 'unstuck');
+      } else if (act === 'absolute') {
         setStyle(el, 'position', 'absolute');
         el.setAttribute('data-msf', 'unstuck');
-      } else {
-        hide(el);
       }
     }
   }
@@ -153,7 +161,12 @@
   function scanAll() {
     if (!level || !document.body) return;
     bodyText = -1;
-    for (const el of onScreen()) check(el);
+    const actions = [];
+    for (const el of onScreen()) {
+      const act = decide(el);
+      if (act) actions.push([el, act]);
+    }
+    applyActions(actions);
     unlock();
   }
   let scrollTimer = 0;
@@ -165,17 +178,21 @@
   function scanSome(nodes) {
     if (!level || !document.body) return;
     bodyText = -1;
+    const actions = [];
     let n = 0;
     for (const [node, deep] of nodes) {
-      check(node);
+      const a = decide(node);
+      if (a) actions.push([node, a]);
       if (deep) {
         for (const el of node.getElementsByTagName('*')) {
-          check(el);
+          const b = decide(el);
+          if (b) actions.push([el, b]);
           if (++n > 400) break;
         }
       }
       if (++n > 400) break;
     }
+    applyActions(actions);
     unlock();
   }
 
@@ -209,8 +226,7 @@
     scanAll();
     if (firstWatch) {
       watch();
-      setTimeout(scanAll, 1500);
-      setTimeout(scanAll, 4000);
+      bootTimers.push(setTimeout(scanAll, 1500), setTimeout(scanAll, 4000));
     }
     return hidden;
   }
@@ -222,6 +238,8 @@
     observer = null;
     clearTimeout(timer); timer = 0;
     clearTimeout(scrollTimer); scrollTimer = 0;
+    for (const id of bootTimers) clearTimeout(id);
+    bootTimers = [];
     pending = new Map();
     for (const [el, prop, value, priority] of changes.reverse()) {
       if (value) el.style.setProperty(prop, value, priority); else el.style.removeProperty(prop);
@@ -247,7 +265,7 @@
     browser.storage.local.get({ enabled: true, popupSites: {}, pausedSites: [] }).then(({ enabled, popupSites, pausedSites }) => {
       if (!enabled || onList(pausedSites)) return;
       const lvl = onList(popupSites);
-      if (lvl) start(lvl, true);
+      if (lvl && lvl !== level) start(lvl, true);
     });
   }
 

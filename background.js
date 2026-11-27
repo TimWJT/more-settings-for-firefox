@@ -10,6 +10,11 @@ const settingsReady = browser.storage.local.get(MSF_DEFAULTS).then((s) => (setti
 // True when host is one of the sites in the list, or a subdomain of one.
 const onSite = (sites, host) => !!host && sites.some((s) => host === s || host.endsWith('.' + s));
 const hostOf = (url) => { try { return new URL(url).hostname; } catch { return ''; } };
+// True when two URLs are on the same site (allowing www. or subdomain redirects on the same host).
+const sameSite = (a, b) => {
+  const ha = hostOf(a).replace(/^www\./, ''), hb = hostOf(b).replace(/^www\./, '');
+  return !!ha && (ha === hb || ha.endsWith('.' + hb) || hb.endsWith('.' + ha));
+};
 // Off everywhere (the popup's power button) counts as paused on every site.
 const isPaused = (host) => !settings.enabled || onSite(settings.pausedSites, host);
 
@@ -21,15 +26,7 @@ const ACT_KEY = (tabId) => `act${tabId}`;
 const BYPASS_KEY = (tabId) => `bypass${tabId}`;
 const setBypass = (tabId, ms) => browser.storage.session.set({ [BYPASS_KEY(tabId)]: Date.now() + ms });
 
-async function cleanNavigation(details) {
-  if (details.method !== 'GET') return {};
-  if (!settings) await settingsReady;
-  // Cheap checks first: most pages need no change and never touch storage.
-  if (isPaused(hostOf(details.url))) return {};
-  const next = msfCleanOnce(details.url, settings);
-  if (!next) return {};
-  if (details.tabId < 0) return { redirectUrl: next.url };
-
+async function finishCleanNavigation(details, next) {
   const key = ACT_KEY(details.tabId), bkey = BYPASS_KEY(details.tabId);
   const stored = await browser.storage.session.get([key, bkey]);
   if ((stored[bkey] || 0) > Date.now()) return {};
@@ -37,8 +34,8 @@ async function cleanNavigation(details) {
   const now = Date.now();
   // A redirect that was skipped and then had tracking removed counts as one change.
   const chained = prev && prev.page === null && now - prev.time < 10000;
-  // The page loaded and then sent you straight back to the same tracked address (a script putting it back).
-  const again = prev && prev.from === details.url && now - prev.time < 10000;
+  // The page loaded and then sent you straight back to the same tracked address, or re-added a changing token on the same target.
+  const again = prev && (prev.from === details.url || prev.url === next.url) && now - prev.time < 10000;
   const count = chained || again ? (prev.count || 1) + 1 : 1;
   // Loop guard: if the site keeps adding the parameter back, stop cleaning this tab for a bit,
   // and forget the last cleaning so the page that loads now isn't shown as cleaned.
@@ -59,11 +56,40 @@ async function cleanNavigation(details) {
   });
   return { redirectUrl: next.url };
 }
+
+function cleanNavigation(details) {
+  if (details.method !== 'GET') return {};
+  if (settings) {
+    // Cheap checks first: most pages need no change and never allocate a Promise or touch storage.
+    if (isPaused(hostOf(details.url))) return {};
+    const next = msfCleanOnce(details.url, settings);
+    if (!next) return {};
+    if (details.tabId < 0) return { redirectUrl: next.url };
+    return finishCleanNavigation(details, next);
+  }
+  return settingsReady.then(() => {
+    if (isPaused(hostOf(details.url))) return {};
+    const next = msfCleanOnce(details.url, settings);
+    if (!next) return {};
+    if (details.tabId < 0) return { redirectUrl: next.url };
+    return finishCleanNavigation(details, next);
+  });
+}
 browser.webRequest.onBeforeRequest.addListener(cleanNavigation, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] }, ['blocking']);
+// If a cleaned navigation is aborted or fails before committing, clear its pending badge/undo record.
+browser.webRequest.onErrorOccurred.addListener(async (details) => {
+  if (details.tabId < 0) return;
+  const key = ACT_KEY(details.tabId);
+  const act = (await browser.storage.session.get(key))[key];
+  if (act && act.page === null && (details.url === act.url || details.url === act.from)) {
+    await browser.storage.session.remove(key);
+  }
+}, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
 
 browser.menus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'copy-clean-link' || !info.linkUrl) return;
-  const { url, notes } = msfCleanFullyWithNotes(info.linkUrl);
+  if (!settings) await settingsReady;
+  const { url, notes } = msfCleanFullyWithNotes(info.linkUrl, settings);
   let ok = true;
   try { await navigator.clipboard.writeText(url); } catch { ok = false; }
   // Always say what happened, so a link that works differently once shared isn't a mystery.
@@ -138,7 +164,7 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
     const key = ACT_KEY(tabId);
     const act = (await browser.storage.session.get(key))[key];
     if (act) {
-      if (act.page === null && Date.now() - act.time < 30000) {
+      if (act.page === null && Date.now() - act.time < 30000 && sameSite(change.url, act.url)) {
         act.page = change.url;  // the page the cleaned link ended up on
         await browser.storage.session.set({ [key]: act });
       } else if (act.page !== change.url) {
@@ -147,7 +173,7 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
     }
   }
   if (change.url || change.status === 'complete') updateBadge(tabId, tab.url);
-});
+}, { properties: ['url', 'status'] });
 browser.tabs.onRemoved.addListener((tabId) => browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId)]));
 
 const updateAllBadges = () => browser.tabs.query({ discarded: false }).then((tabs) => tabs.forEach((t) => updateBadge(t.id, t.url)));
@@ -160,6 +186,7 @@ async function applyPrivacy() {
   await Promise.all([
     set(p.network.webRTCIPHandlingPolicy, settings.webrtcProtect, 'default_public_interface_only'),
     set(p.websites.hyperlinkAuditingEnabled, settings.blockPing, false),
+    set(p.network.networkPredictionEnabled, settings.blockPrefetch, false),
     set(p.websites.resistFingerprinting, settings.resistFingerprinting, true),
   ]);
 }
@@ -177,15 +204,21 @@ function chromeVersion() {
 
 async function chromeHeaders() {
   const v = chromeVersion();
-  // Chrome on the same kind of computer: Mac, Linux, else Windows. Same choice in content/chrome-mask.js.
+  // Chrome on the same kind of device: Mac, Android, Linux, else Windows. Same choice in content/chrome-mask.js.
   const os = (await browser.runtime.getPlatformInfo()).os;
-  const system = os === 'mac' ? 'Macintosh; Intel Mac OS X 10_15_7' : os === 'linux' ? 'X11; Linux x86_64' : 'Windows NT 10.0; Win64; x64';
-  const ua = `Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Safari/537.36`;
+  const android = os === 'android';
+  const system = os === 'mac' ? 'Macintosh; Intel Mac OS X 10_15_7'
+    : android ? 'Linux; Android 10; K'
+    : os === 'linux' ? 'X11; Linux x86_64'
+    : 'Windows NT 10.0; Win64; x64';
+  const ua = android
+    ? `Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Mobile Safari/537.36`
+    : `Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Safari/537.36`;
   return [
     { header: 'User-Agent', operation: 'set', value: ua },
     { header: 'Sec-CH-UA', operation: 'set', value: `"Chromium";v="${v}", "Google Chrome";v="${v}", "Not/A)Brand";v="99"` },
-    { header: 'Sec-CH-UA-Mobile', operation: 'set', value: '?0' },
-    { header: 'Sec-CH-UA-Platform', operation: 'set', value: os === 'mac' ? '"macOS"' : os === 'linux' ? '"Linux"' : '"Windows"' },
+    { header: 'Sec-CH-UA-Mobile', operation: 'set', value: android ? '?1' : '?0' },
+    { header: 'Sec-CH-UA-Platform', operation: 'set', value: os === 'mac' ? '"macOS"' : android ? '"Android"' : os === 'linux' ? '"Linux"' : '"Windows"' },
   ];
 }
 
@@ -289,23 +322,41 @@ browser.commands.onCommand.addListener((command) => {
   if (command === 'duplicate-tab') duplicateTabs();
 });
 
-browser.runtime.onMessage.addListener((msg) => {
+const SITE_KEYS = ['popupSites', 'chromeSites', 'pausedSites'];
+const isStringArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+const isPopupMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every((x) => x === 'popups' || x === 'all');
+// Tracks writes started by saveSites so storage.onChanged doesn't run applyAll(['sites']) + updateAllBadges() a second time.
+let pendingSiteSaves = 0;
+
+browser.runtime.onMessage.addListener((msg, sender) => {
+  // Only extension pages (the popup) may send privileged messages.
+  if (sender?.tab) return;
   // Popup: save per-site lists and wait until the rules are in place (so a reload uses them).
   if (msg?.type === 'saveSites') {
-    // Only the per-site lists can be saved this way.
-    const changes = Object.fromEntries(Object.entries(msg.changes || {})
-      .filter(([k]) => ['popupSites', 'chromeSites', 'pausedSites'].includes(k)));
+    // Only the per-site lists with valid shapes can be saved this way.
+    const raw = Object.fromEntries(Object.entries(msg.changes || {})
+      .filter(([k, v]) => (k === 'popupSites' && isPopupMap(v)) || ((k === 'chromeSites' || k === 'pausedSites') && isStringArray(v))));
     return settingsReady.then(async () => {
-      await browser.storage.local.set(changes);
+      const changes = Object.fromEntries(Object.entries(raw).filter(([k, v]) => JSON.stringify(settings[k]) !== JSON.stringify(v)));
+      if (!Object.keys(changes).length) return true;
+      pendingSiteSaves++;
+      try {
+        await browser.storage.local.set(changes);
+      } catch (e) {
+        pendingSiteSaves = Math.max(0, pendingSiteSaves - 1);
+        throw e;
+      }
       Object.assign(settings, changes);
       await applyAll(['sites']);
       await updateAllBadges();
+      if ('pausedSites' in changes) wakePopupTabs();
       return true;
     });
   }
   // Popup: after turning the add-on off or on here, can this page catch up without a reload?
   // Chrome mode (the browser name was already sent) and link cleaning (the address already loaded) can't.
   if (msg?.type === 'reloadNeeded') {
+    if (typeof msg.url !== 'string' || !Number.isInteger(msg.tabId) || msg.tabId < 0) return Promise.resolve(false);
     return settingsReady.then(async () => {
       const host = hostOf(msg.url);
       if (validHost(host) && onSite(settings.chromeSites, host)) return true;
@@ -341,14 +392,19 @@ function applyAll(parts = ['privacy', 'sites', 'menu']) {
   return applying;
 }
 
-const PRIVACY_KEYS = ['webrtcProtect', 'blockPing', 'resistFingerprinting'];
+const PRIVACY_KEYS = ['webrtcProtect', 'blockPing', 'blockPrefetch', 'resistFingerprinting'];
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   settingsReady.then(() => {
     for (const [k, { newValue }] of Object.entries(changes)) settings[k] = newValue ?? MSF_DEFAULTS[k];
+    const keys = Object.keys(changes);
+    if (pendingSiteSaves > 0 && keys.length && keys.every((k) => SITE_KEYS.includes(k))) {
+      pendingSiteSaves--;
+      return;
+    }
     const parts = 'enabled' in changes ? ['privacy', 'sites', 'menu'] : [];
     if (PRIVACY_KEYS.some((k) => k in changes)) parts.push('privacy');
-    if ('popupSites' in changes || 'chromeSites' in changes || 'pausedSites' in changes) parts.push('sites');
+    if (SITE_KEYS.some((k) => k in changes)) parts.push('sites');
     if ('cleanLinkMenu' in changes) parts.push('menu');
     if (parts.length) applyAll(parts).then(updateAllBadges);
     if ('enabled' in changes || 'pausedSites' in changes) wakePopupTabs();

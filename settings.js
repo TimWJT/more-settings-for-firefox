@@ -9,6 +9,7 @@ const MSF_DEFAULTS = {
   // Privacy (Firefox settings changed through browser.privacy)
   webrtcProtect: true,
   blockPing: true,
+  blockPrefetch: true,
   resistFingerprinting: false,
   // Tabs
   dupBackground: true,  // stay on the current tab after duplicating

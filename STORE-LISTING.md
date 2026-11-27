@@ -27,9 +27,11 @@ No data collected. Nothing is sent anywhere. Not affiliated with Mozilla.
 
 ## Notes for reviewers
 - All code is unminified and written for this add-on.
-- `<all_urls>` + `webRequestBlocking`: removes tracking parameters and redirect wrappers from top-level navigations only.
+- `<all_urls>` + `webRequestBlocking`: removes tracking parameters, phishing userinfo (`user:pass@host`), and redirect wrappers from top-level navigations only.
 - `declarativeNetRequest`: changes the User-Agent only on sites the user switches "Pretend to be Chrome" on for.
-- `privacy`: on install it turns on two settings, both shown as switches in the popup and undone when switched off or when the add-on is removed: WebRTC only uses the public network interface, and `<a ping>` is off.
+- `scripting`: injects the per-site pop-up remover and the "Copy clean link" toast notification.
+- `menus` + `clipboardWrite`: provides the "Copy clean link" link context-menu item.
+- `privacy`: on install it turns on three settings, all shown as switches in the popup and undone when switched off or when the add-on is removed: WebRTC only uses the public network interface, `<a ping>` is off, and speculative network preloading (`networkPredictionEnabled`) is off.
 
 ## Categories
 Privacy & Security, Tabs
