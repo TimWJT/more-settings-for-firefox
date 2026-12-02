@@ -13,8 +13,11 @@ const MSF_DEFAULTS = {
   resistFingerprinting: false,
   // Tabs
   dupBackground: true,  // stay on the current tab after duplicating
+  tabColour: false,            // Firefox's tab bar and toolbar take the colour of the page
+  tabColourSiteColour: false,  // ...or the site's own theme colour (<meta name="theme-color">) when it has one
   // Per site
   popupSites: {},   // { "example.com": "popups" | "all" }
   chromeSites: [],  // ["example.com"]
   pausedSites: [],  // ["example.com"]: this add-on does nothing there
+  tabColourOffSites: [],  // ["example.com"]: Firefox's normal tab bar colours there
 };

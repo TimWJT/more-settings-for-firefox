@@ -243,7 +243,21 @@ function sitePanel() {
       h('li', {}, h('b', {}, 'Firefox: '), 'click the shield left of the address bar and turn protection off for this site.')),
     note('Reload after each one. Whatever fixes it was the cause.'));
 
-  return [top, popups, chrome, broken];
+  // Tab bar colour for this site (only shown while the feature is on).
+  const colour = current.tabColour && siteOk() ? wide('Tab bar colour',
+    switchRow({
+      label: 'Match the tab bar here',
+      hint: "Off: Firefox's normal colours on this site",
+      get: () => !onList(current.tabColourOffSites),
+      set: async (on) => {
+        const sites = current.tabColourOffSites.filter((s) => !covers(s));
+        if (!on) sites.push(host);
+        current.tabColourOffSites = sites;
+        await browser.runtime.sendMessage({ type: 'saveSites', changes: { tabColourOffSites: sites } });
+      },
+    })) : null;
+
+  return [top, popups, chrome, ...(colour ? [colour] : []), broken];
 }
 
 // ---------- Links ----------
@@ -355,7 +369,23 @@ function tabsPanel() {
       h('div', { class: 'keyrow' }, h('span', { class: 'name' }, 'Shortcut'), box, reset),
       status,
       switchRow({ key: 'dupBackground', label: 'Stay on this tab', hint: 'The copy opens next to it in the background. Select several tabs with Ctrl+click to copy them all.' })),
+    tabColourCard(),
   ];
+}
+
+// Firefox's tab bar and toolbar take the colour of the page. Changes show straight away, no reload.
+function tabColourCard() {
+  const own = checkRow({ key: 'tabColourSiteColour', label: "Use the site's own colour if it has one" });
+  own.input.disabled = !current.tabColour;
+  return wide('Tab bar colour',
+    switchRow({
+      label: 'Match the tab bar to the page',
+      hint: 'Tabs and toolbar take the colour of the top of each website',
+      get: () => !!current.tabColour,
+      set: (on) => { current.tabColour = on; own.input.disabled = !on; return save({ tabColour: on }); },
+    }),
+    h('div', { class: 'checks' }, own),
+    note('Turn it off for one site on the This site tab.'));
 }
 
 // ---------- Check-up ----------

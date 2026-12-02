@@ -173,8 +173,21 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
     }
   }
   if (change.url || change.status === 'complete') updateBadge(tabId, tab.url);
+  // Tab bar colour. (Settings may still be loading when this event woke the page; waiting costs nothing then.)
+  const tcLook = tab.active && (change.status === 'complete' || (change.url && tab.status === 'complete'));
+  if (!tcLook && change.status !== 'loading') return;
+  await settingsReady;
+  if (!settings.tabColour) return;
+  // Look again once the page has loaded, or after a single-page site changed its address.
+  if (tcLook) tcSoon(tab.windowId, change.url ? 300 : 0);
+  // A new page in the tab: its script has to say hello again before it counts as there, and the old page's
+  // colour no longer applies.
+  if (change.status === 'loading') browser.storage.session.get(TC_KEY(tabId)).then((s) => {
+    const v = s[TC_KEY(tabId)];
+    if (v) browser.storage.session.set({ [TC_KEY(tabId)]: { ...v, script: false, meta: null, x: 0, y: 0, rgb: null } });
+  });
 }, { properties: ['url', 'status'] });
-browser.tabs.onRemoved.addListener((tabId) => browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId)]));
+browser.tabs.onRemoved.addListener((tabId) => browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId), TC_KEY(tabId)]));
 
 const updateAllBadges = () => browser.tabs.query({ discarded: false }).then((tabs) => tabs.forEach((t) => updateBadge(t.id, t.url)));
 
@@ -229,10 +242,11 @@ const matchesFor = (hosts) => hosts.flatMap((h) => [`*://${h}/*`, `*://*.${h}/*`
 
 // Registers (or removes) a content script, but only touches Firefox when something actually changed,
 // so a page loading at the same moment never sees a gap.
-async function registerScript(id, hosts, paused, options) {
+// `matches` is a list of URL patterns; empty removes the script.
+async function registerScript(id, matches, paused, options) {
   const existing = (await browser.scripting.getRegisteredContentScripts({ ids: [id] }))[0];
-  const wanted = hosts.length
-    ? { id, matches: matchesFor(hosts), excludeMatches: paused.length ? matchesFor(paused) : undefined, persistAcrossSessions: true, ...options }
+  const wanted = matches.length
+    ? { id, matches, excludeMatches: paused.length ? matchesFor(paused) : undefined, persistAcrossSessions: true, ...options }
     : null;
   const same = (a, b) => JSON.stringify([...(a || [])].sort()) === JSON.stringify([...(b || [])].sort());
   // Unset options are compared as Firefox's defaults.
@@ -250,8 +264,11 @@ async function applySites() {
   // Paused sites get nothing, even when the setting is on for their parent domain (pause shop.example.com, keep example.com).
   const paused = settings.pausedSites.filter(validHost);
   const steps = [
-    () => registerScript('popups', popupHosts, paused, { js: ['content/popups.js'], runAt: 'document_idle' }),
-    () => registerScript('chrome-mask', chromeHosts, paused, {
+    () => registerScript('popups', matchesFor(popupHosts), paused, { js: ['content/popups.js'], runAt: 'document_idle' }),
+    // Tab bar colour: every website except paused sites and the ones it's turned off for.
+    () => registerScript('tab-colour', settings.enabled && settings.tabColour ? ['http://*/*', 'https://*/*'] : [],
+      [...paused, ...settings.tabColourOffSites.filter(validHost)], { js: ['content/tab-colour.js'], runAt: 'document_end' }),
+    () => registerScript('chrome-mask', matchesFor(chromeHosts), paused, {
       js: ['content/chrome-mask.js'], runAt: 'document_start', allFrames: true, matchOriginAsFallback: true, world: 'MAIN',
     }),
     async () => {
@@ -289,6 +306,228 @@ async function wakePopupTabs() {
   }
 }
 
+// ---------- Tab bar colour: Firefox's tabs and toolbar take the colour of the page ----------
+// How it sees the colour: a tiny picture of the top 16 px of the tab you're looking at (captureVisibleTab with a
+// rect, scaled to a quarter), and the most common colour in it. That's exact for pictures, gradients and videos
+// too, which reading the page's CSS can't be, and it costs a few ms in the background, never in the page.
+// The picture is only read here and thrown away. content/tab-colour.js only says *when* to look again.
+// Each window gets its own colours (theme.update with a windowId), from its active tab.
+const TC_KEYS = ['enabled', 'tabColour', 'tabColourSiteColour'];
+const TC_KEY = (tabId) => `tc${tabId}`;  // { rgb, meta } per tab, so switching tabs recolours at once
+const tcApplied = new Map();  // windowId -> colour last set there ('reset' = Firefox's own), to skip repeats
+const tcTimers = new Map();   // windowId -> pending look
+const tcGen = new Map();      // windowId -> number of the newest look, so an older, slower look never wins
+const tcLast = new Map();     // windowId -> when the last picture was taken (at most one per TC_GAP ms)
+const TC_GAP = 400;
+
+// Off for this tab: feature off, add-on off, site paused, or tab colour turned off for the site.
+// Firefox's own pages (new tab, settings, add-ons) always keep Firefox's normal colours, which they're made for.
+function tcOnFor(url) {
+  if (!settings.enabled || !settings.tabColour || !/^(https?|file):/.test(url || '')) return false;
+  const host = hostOf(url);
+  return !(onSite(settings.pausedSites, host) || onSite(settings.tabColourOffSites, host));
+}
+
+let tcCtx = null;
+// Any CSS colour text -> [r, g, b], or null when it isn't a solid colour.
+function tcParse(text) {
+  tcCtx ??= new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+  tcCtx.clearRect(0, 0, 1, 1);
+  tcCtx.fillStyle = '#00000000';
+  tcCtx.fillStyle = text;
+  tcCtx.fillRect(0, 0, 1, 1);
+  const [r, g, b, a] = tcCtx.getImageData(0, 0, 1, 1).data;
+  return a === 255 ? [r, g, b] : null;
+}
+
+// `x`, `y`: how far the page is scrolled (the picture's position is measured from the top of the document).
+async function tcCapture(tab, x = 0, y = 0) {
+  // Leave out the right edge, where a classic scrollbar can sit.
+  const width = Math.max(16, Math.min(tab.width || 1200, 5000) - 20);
+  const url = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'png', rect: { x, y, width, height: 16 }, scale: 0.25 });
+  const bmp = await createImageBitmap(await (await fetch(url)).blob());
+  const c = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d', { willReadFrequently: true });
+  c.drawImage(bmp, 0, 0);
+  const px = c.getImageData(0, 0, bmp.width, bmp.height).data;
+  bmp.close();
+  // Group near-identical colours (5 bits per channel) and take the biggest group, so text, logos and a thin
+  // coloured line along the top don't count. A busy picture with no clear winner gets its average colour.
+  const groups = new Map();
+  const all = [0, 0, 0, 0];
+  for (let i = 0; i < px.length; i += 4) {
+    const k = ((px[i] >> 3) << 10) | ((px[i + 1] >> 3) << 5) | (px[i + 2] >> 3);
+    const g = groups.get(k) || [0, 0, 0, 0];
+    g[0] += px[i]; g[1] += px[i + 1]; g[2] += px[i + 2]; g[3]++;
+    groups.set(k, g);
+    all[0] += px[i]; all[1] += px[i + 1]; all[2] += px[i + 2]; all[3]++;
+  }
+  if (!all[3]) return null;
+  let best = all;
+  for (const g of groups.values()) if (g[3] > (best === all ? 0 : best[3])) best = g;
+  if (best[3] < all[3] * 0.2) best = all;
+  return [0, 1, 2].map((i) => Math.round(best[i] / best[3]));
+}
+
+// ----- Colours for the whole bar, worked out from the one page colour -----
+const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+const luminance = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+const css = ([r, g, b], alpha = 1) => (alpha === 1 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${alpha})`);
+const WHITE = [255, 255, 255], BLACK = [0, 0, 0];
+const LIGHT_TEXT = [251, 251, 254], DARK_TEXT = [21, 20, 26];
+// White or black text, whichever reads better on that colour (WCAG contrast).
+const isDark = (c) => (1.05 / (luminance(c) + 0.05)) > ((luminance(c) + 0.05) / 0.05);
+const textOn = (c) => (isDark(c) ? LIGHT_TEXT : DARK_TEXT);
+
+function tcTheme(page) {
+  const dark = isDark(page);
+  const text = textOn(page);
+  // Tab strip, toolbar and bookmarks bar are all the page's own colour, so Firefox and the page look like one
+  // surface. The open tab and the address bar are a gentle step darker (light pages) or lighter (dark pages).
+  const step = (t) => (dark ? mix(page, WHITE, t) : mix(page, BLACK, t));
+  const tab = step(dark ? 0.14 : 0.09);
+  const field = step(dark ? 0.1 : 0.06);
+  const focus = dark ? mix(page, WHITE, 0.17) : mix(page, WHITE, 0.75);
+  const tabText = textOn(tab), fieldText = textOn(field), focusText = textOn(focus);
+  return {
+    colors: {
+      frame: css(page),
+      frame_inactive: css(page),
+      tab_background_text: css(text),
+      tab_background_separator: css(text, 0.25),
+      tab_selected: css(tab),
+      tab_text: css(tabText),
+      tab_line: 'transparent',
+      tab_loading: css(text, 0.7),
+      toolbar: css(page),
+      toolbar_text: css(text),
+      icons: css(text),
+      toolbar_top_separator: 'transparent',
+      toolbar_bottom_separator: css(page),  // no line between the toolbar and the page
+      toolbar_vertical_separator: css(text, 0.2),
+      toolbar_field: css(field),
+      toolbar_field_text: css(fieldText),
+      toolbar_field_border: 'transparent',
+      toolbar_field_focus: css(focus),
+      toolbar_field_text_focus: css(focusText),
+      popup: css(focus),
+      popup_text: css(focusText),
+      popup_border: css(focusText, 0.15),
+      popup_highlight: css(mix(focus, focusText, 0.12)),
+      popup_highlight_text: css(focusText),
+      sidebar: css(page),
+      sidebar_text: css(text),
+      sidebar_border: css(text, 0.15),
+      button_background_hover: css(text, 0.1),
+      button_background_active: css(text, 0.2),
+    },
+    // Menus follow the bar. Websites keep following your system's light/dark setting, so a white page can't
+    // make every other site switch to light mode.
+    properties: { color_scheme: dark ? 'dark' : 'light', content_color_scheme: 'system' },
+  };
+}
+
+async function tcApply(windowId, rgb) {
+  const key = rgb ? rgb.join() : 'reset';
+  if (tcApplied.get(windowId) === key) return;
+  tcApplied.set(windowId, key);
+  try {
+    if (rgb) await browser.theme.update(windowId, tcTheme(rgb));
+    else await browser.theme.reset(windowId);
+  } catch { tcApplied.delete(windowId); }  // window closed
+}
+
+// Looks at the active tab of a window again and colours the bar.
+async function tcRefresh(windowId) {
+  await settingsReady;
+  const gen = (tcGen.get(windowId) || 0) + 1;
+  tcGen.set(windowId, gen);
+  const [tab] = await browser.tabs.query({ windowId, active: true }).catch(() => []);
+  if (!tab) return;
+  if (!tcOnFor(tab.url)) return tcApply(windowId, null);
+  const key = TC_KEY(tab.id);
+  const saved = (await browser.storage.session.get(key))[key] || {};
+  let rgb = settings.tabColourSiteColour && saved.meta ? tcParse(saved.meta) : null;
+  if (!rgb) {
+    tcLast.set(windowId, Date.now());
+    rgb = await tcCapture(tab, saved.x, saved.y).catch(() => null);
+  }
+  if (!rgb) return;  // couldn't look just now (window minimised): keep what it has
+  // While it was looking: a newer look started, you switched tab or page, or it was turned off. Then this
+  // picture is out of date and must not win.
+  const stale = (now) => tcGen.get(windowId) !== gen || now?.id !== tab.id || now.url !== tab.url || !tcOnFor(now.url);
+  const [now] = await browser.tabs.query({ windowId, active: true }).catch(() => []);
+  if (stale(now)) return;
+  // Read again just before writing, so what the page sent meanwhile (scroll position, theme-color) is kept.
+  const fresh = (await browser.storage.session.get(key))[key] || {};
+  await browser.storage.session.set({ [key]: { ...fresh, rgb } });
+  if (stale(now)) return;
+  await tcApply(windowId, rgb);
+}
+
+function tcSoon(windowId, ms = 120) {
+  if (settings && !settings.tabColour) return;
+  clearTimeout(tcTimers.get(windowId));
+  // At most one picture every TC_GAP ms per window, however often a page says it changed.
+  const wait = Math.max(ms, (tcLast.get(windowId) || 0) + TC_GAP - Date.now());
+  tcTimers.set(windowId, setTimeout(() => { tcTimers.delete(windowId); tcRefresh(windowId); }, wait));
+}
+
+// Every window: after a setting changed, the browser started, or the add-on was updated.
+// `everyTab`: also give content/tab-colour.js to every open page (turned on, a site turned back on, add-on
+// updated). Pages loaded after that get it from the registered script. Browser start skips it: the
+// registered script is already in every page loaded since.
+async function tcAll(everyTab = true) {
+  await settingsReady;
+  const tabs = await browser.tabs.query({ active: true }).catch(() => []);
+  for (const t of tabs) {
+    if (!tcOnFor(t.url)) { tcApply(t.windowId, null); continue; }
+    tcRefresh(t.windowId);
+  }
+  if (!settings.enabled || !settings.tabColour) {
+    // Turned off: also undo windows whose active tab isn't a normal page.
+    for (const w of await browser.windows.getAll().catch(() => [])) tcApply(w.id, null);
+    return;
+  }
+  const pages = everyTab ? await browser.tabs.query({ url: ['http://*/*', 'https://*/*'], discarded: false }).catch(() => []) : tabs;
+  for (const t of pages) if (tcOnFor(t.url)) tcEnsureScript(t);
+}
+// Browser start and add-on updates: nothing to do (not even a reset) unless the feature is on.
+const tcAllIfOn = (everyTab) => settingsReady.then(() => settings.enabled && settings.tabColour && tcAll(everyTab));
+
+async function tcEnsureScript(tab) {
+  if (!/^https?:/.test(tab.url) || tab.discarded) return;
+  const key = TC_KEY(tab.id);
+  if ((await browser.storage.session.get(key))[key]?.script) return;
+  browser.scripting.executeScript({ target: { tabId: tab.id }, files: ['content/tab-colour.js'] }).catch(() => {});
+}
+
+// From the page: something may look different at the top. There's no tabs.onActivated listener on purpose:
+// it would wake this page on every tab switch for everyone, feature on or off. The page script reports
+// switches instead (`shown` when its tab comes to the front, `hidden` when you leave it, which covers
+// switching to Firefox's own pages, where no script runs). Replies { stop: true } when it's off for this
+// page, so the script stops listening.
+async function tcFromPage(tab, { meta, x, y, shown, hidden }) {
+  await settingsReady;
+  const key = TC_KEY(tab.id);
+  if (!tcOnFor(tab.url)) {
+    browser.storage.session.remove(key);  // turned back on later: the script is added again
+    return { stop: true };
+  }
+  if (hidden) { tcSoon(tab.windowId, 60); return; }
+  const saved = (await browser.storage.session.get(key))[key] || {};
+  if (saved.meta !== meta || !saved.script || saved.x !== x || saved.y !== y) {
+    await browser.storage.session.set({ [key]: { ...saved, meta, x, y, script: true } });
+  }
+  if (!tab.active) return;
+  // Switched to this tab: show the colour it had last time straight away, then take a fresh look.
+  if (shown) {
+    const c = (settings.tabColourSiteColour && meta ? tcParse(meta) : null) || saved.rgb;
+    if (c) tcApply(tab.windowId, c);
+  }
+  tcSoon(tab.windowId, 0);
+}
+
 // ---------- Tabs: duplicate with a keyboard shortcut (Alt+Shift+D unless changed in the popup) ----------
 async function selectedTabs() {
   return browser.tabs.query({ currentWindow: true, highlighted: true });
@@ -322,20 +561,30 @@ browser.commands.onCommand.addListener((command) => {
   if (command === 'duplicate-tab') duplicateTabs();
 });
 
-const SITE_KEYS = ['popupSites', 'chromeSites', 'pausedSites'];
+const SITE_KEYS = ['popupSites', 'chromeSites', 'pausedSites', 'tabColourOffSites'];
 const isStringArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const isPopupMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every((x) => x === 'popups' || x === 'all');
 // Tracks writes started by saveSites so storage.onChanged doesn't run applyAll(['sites']) + updateAllBadges() a second time.
 let pendingSiteSaves = 0;
 
 browser.runtime.onMessage.addListener((msg, sender) => {
-  // Only extension pages (the popup) may send privileged messages.
-  if (sender?.tab) return;
+  // From content/tab-colour.js: the top of the page may look different now.
+  if (msg?.type === 'tabColour' && sender?.tab) {
+    const num = (v) => (Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0);
+    return tcFromPage(sender.tab, {
+      meta: typeof msg.meta === 'string' ? msg.meta.slice(0, 64) : null,
+      x: num(msg.x), y: num(msg.y), shown: msg.shown === true, hidden: msg.hidden === true,
+    });
+  }
+  // Only this add-on's own pages (the popup, or popup.html opened in a tab) may send privileged messages.
+  // Content scripts report the web page's address here, so they never pass.
+  if (sender?.id !== browser.runtime.id || !sender.url?.startsWith(browser.runtime.getURL(''))) return;
   // Popup: save per-site lists and wait until the rules are in place (so a reload uses them).
   if (msg?.type === 'saveSites') {
     // Only the per-site lists with valid shapes can be saved this way.
     const raw = Object.fromEntries(Object.entries(msg.changes || {})
-      .filter(([k, v]) => (k === 'popupSites' && isPopupMap(v)) || ((k === 'chromeSites' || k === 'pausedSites') && isStringArray(v))));
+      .filter(([k, v]) => (k === 'popupSites' && isPopupMap(v))
+        || (['chromeSites', 'pausedSites', 'tabColourOffSites'].includes(k) && isStringArray(v))));
     return settingsReady.then(async () => {
       const changes = Object.fromEntries(Object.entries(raw).filter(([k, v]) => JSON.stringify(settings[k]) !== JSON.stringify(v)));
       if (!Object.keys(changes).length) return true;
@@ -350,6 +599,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       await applyAll(['sites']);
       await updateAllBadges();
       if ('pausedSites' in changes) wakePopupTabs();
+      if ('pausedSites' in changes || 'tabColourOffSites' in changes) tcAll();
       return true;
     });
   }
@@ -406,17 +656,20 @@ browser.storage.onChanged.addListener((changes, area) => {
     if (PRIVACY_KEYS.some((k) => k in changes)) parts.push('privacy');
     if (SITE_KEYS.some((k) => k in changes)) parts.push('sites');
     if ('cleanLinkMenu' in changes) parts.push('menu');
+    if ('tabColour' in changes) parts.push('sites');
     if (parts.length) applyAll(parts).then(updateAllBadges);
     if ('enabled' in changes || 'pausedSites' in changes) wakePopupTabs();
+    // (The popup's own site-list saves return above and run tcAll from saveSites.)
+    if ([...TC_KEYS, 'pausedSites', 'tabColourOffSites'].some((k) => k in changes)) tcAll();
   });
 });
 
-browser.runtime.onInstalled.addListener(() => applyAll());
+browser.runtime.onInstalled.addListener(() => applyAll().then(() => tcAllIfOn(true)));
 // Check the per-site scripts and rules are in place once per browser session (browser start, add-on
 // re-enabled or updated), not on every wake-up: storage.session is empty again after each of those.
 // Measured: re-checking on every wake added ~25 ms to the first page load after the add-on had been idle.
 // It also waits a moment so it never competes with the page load that woke this page up.
-browser.runtime.onStartup.addListener(() => applyAll(['menu']));
+browser.runtime.onStartup.addListener(() => { applyAll(['menu']); tcAllIfOn(false); });
 setTimeout(async () => {
   if ((await browser.storage.session.get('sitesChecked')).sitesChecked) return;
   await applyAll(['sites']);

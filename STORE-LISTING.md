@@ -19,6 +19,7 @@ The Firefox settings you wish it had, in one small add-on. Made to sit next to u
 - **See everything it changed**: a number on the icon, one-click undo and a pause switch per site
 - **Hidden privacy settings**: hide your local IP, block click pings, strong fingerprint protection
 - **Duplicate tab** with Alt+Shift+D
+- **Tab bar colour** (off until you turn it on): Firefox's tabs and toolbar take each website's colour, so the browser and the page look like one
 - **Check-up** of Firefox's own privacy settings
 
 On install it hides your local IP from WebRTC and blocks click pings. Both are switches you can turn off.
@@ -31,13 +32,14 @@ No data collected. Nothing is sent anywhere. Not affiliated with Mozilla.
 - `declarativeNetRequest`: changes the User-Agent only on sites the user switches "Pretend to be Chrome" on for.
 - `scripting`: injects the per-site pop-up remover and the "Copy clean link" toast notification.
 - `menus` + `clipboardWrite`: provides the "Copy clean link" link context-menu item.
+- `theme` + `tabs.captureVisibleTab` (only when the user turns on "Match the tab bar to the page"): looks at a 16-pixel strip at the top of the visible tab, scaled down, to find its colour, then colours that window's toolbar with `theme.update(windowId)`. The picture is read in memory and thrown away; nothing is stored or sent. `content/tab-colour.js` only reports when the page may have changed (load, scroll, dark-mode switch) and the site's `<meta name="theme-color">`.
 - `privacy`: on install it turns on three settings, all shown as switches in the popup and undone when switched off or when the add-on is removed: WebRTC only uses the public network interface, `<a ping>` is off, and speculative network preloading (`networkPredictionEnabled`) is off.
 
 ## Categories
 Privacy & Security, Tabs
 
 ## Tags
-privacy, tracking, clean urls, user agent, popup blocker, duplicate tab
+privacy, tracking, clean urls, user agent, popup blocker, duplicate tab, tab bar colour, theme
 
 ## License
 All Rights Reserved (matches the LICENSE file).

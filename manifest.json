@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "More Settings for Firefox",
-  "version": "1.0.3",
-  "description": "Privacy extras Firefox and uBlock Origin don't have: clean tracking out of links (and see when it happens), remove pop-ups per site, pretend to be Chrome, hidden privacy settings, Alt+Shift+D duplicate tab.",
+  "version": "1.1.0",
+  "description": "Privacy extras Firefox and uBlock Origin don't have: clean tracking out of links, remove pop-ups per site, pretend to be Chrome, hidden privacy settings, Alt+Shift+D duplicate tab and a tab bar that matches each website.",
   "icons": {
     "48": "icon.svg",
     "96": "icon.svg"
@@ -35,7 +35,8 @@
     "webRequest",
     "webRequestBlocking",
     "menus",
-    "clipboardWrite"
+    "clipboardWrite",
+    "theme"
   ],
   "host_permissions": [
     "<all_urls>"

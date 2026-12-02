@@ -76,6 +76,38 @@ model) claimed several of these were impossible; it was wrong.
 - Only re-register scripts and rules when they actually changed, so a page loading at that moment never sees a gap.
 - `elementsFromPoint` skips `pointer-events: none` elements. Fine for pop-ups (they take clicks), but keep in mind.
 
+## Tab bar colour (1.1.0, 2026-12-03)
+
+Off by default. Written from scratch; Tim used Adaptive Tab Bar Colour (MIT) as the demo of the look he wants,
+but none of its code was read or copied, so the add-on stays All Rights Reserved.
+
+- **Look (Tim's pick, from his screenshots of that add-on):** tab strip, toolbar and bookmarks bar are all exactly
+  the page colour; the open tab and the address bar are a gentle step darker (light pages) or lighter (dark pages).
+  Text is white or near-black, whichever has more contrast.
+- **How it sees the colour:** `tabs.captureVisibleTab` with `rect` (16 px tall) and `scale: 0.25`, then the biggest
+  group of near-identical colours (5 bits per channel). A thin coloured line along the top, text and logos lose the
+  vote; a busy picture (<20% for any one colour) gets its average. 1-2 ms per look, in the background page only.
+  Reading CSS instead can't see gradients, images or videos.
+- **Gotcha:** `rect` is measured from the top of the **document**, not the screen. The content script sends
+  `scrollX/scrollY` with each message and the capture adds them (a fixed header still shows up correctly).
+- `content_color_scheme: 'system'` in the theme. Otherwise a white page would make Firefox tell every website to
+  use light mode (Firefox's "website appearance" follows the theme by default).
+- Firefox's own pages (`about:`, other add-ons' pages) always get `theme.reset(windowId)`.
+- Per window (`theme.update(windowId)`), from that window's active tab. Tab switches show the last colour that tab
+  had at once (`storage.session` `tc<tabId>`), then take a fresh look.
+- **Zero cost when off:** no `tabs.onActivated` or `windows.onRemoved` listener. Top-level listeners wake the event
+  page for every user, so they'd cost a wake-up on every tab switch with the feature off. The page script reports
+  switches instead: `shown` when its tab comes to the front, `hidden` when you leave (covers switching to
+  `about:` pages, where no script runs). Browser start and add-on updates do nothing unless it's on.
+- `content/tab-colour.js` is registered on all http(s) pages only while the feature is on, minus paused sites and
+  `tabColourOffSites`. It never reads colours; it says when to look again: load, scroll end (capture phase, catches
+  scrolling `<div>`s), back/forward cache, light/dark change, class/data-theme on `<html>`/`<body>` (not `style`:
+  sites change it constantly), and theme-color `<meta>` changes. Turning it on gives every open page the script.
+  When it's turned off (or the site is), the background replies `{stop: true}` and the script removes its listeners.
+- **Speed limits:** at most one picture per window every 400 ms (`TC_GAP`). Each look has a number (`tcGen`); a slower,
+  older look, or one that finishes after you switched tab or turned it off, is thrown away.
+- `theme` permission shows no install warning, so updating users aren't asked again.
+
 ## Speed (measured 2026-11-10 with `tools/bench2.py`)
 
 Medians from two headless Firefox instances taking turns on local pages:

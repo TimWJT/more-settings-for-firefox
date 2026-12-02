@@ -4,6 +4,7 @@ Needs Python with `selenium` (`python -m venv venv && venv/Scripts/pip install s
 
 - `test_msf.py`: feature tests (20 checks: link cleaning, undo, pause, pop-up remover, Chrome mode, duplicate shortcut). Screenshots go to the `OUT` folder set at the top.
 - `bench2.py`: speed. Two Firefox instances (without / with the add-on) loading local test pages in turn, medians in ms. `bench.py` holds the shared pages and helpers.
+- `test_tab_colour.py`: tab bar colour (28 checks: red/white/dark/black/cream pages, thin top stripe, gradient, site theme colour, dark-mode switch, scrolling, fixed header, tab switching, Firefox's own pages, per-site off, add-on off). Reads the toolbar colour Firefox really draws and saves window screenshots to `MSF_OUT`. Also prints how long one look takes (~1-2 ms).
 - `sticky_check.py`: "unstick headers" catches a sticky bar further down the page after scrolling.
 
 Results on 2026-11-10 (headless, local pages): page load +1 to +4 ms; link with tracking +4 to +5 ms;

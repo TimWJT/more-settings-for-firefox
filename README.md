@@ -22,6 +22,7 @@ It is made to sit next to uBlock Origin, not replace it. Keep uBlock Origin for 
 - **Pretend to be Chrome** on sites that say Firefox isn't supported.
 - **Hidden privacy settings**: hide your local IP from WebRTC, block click pings, and optional strong fingerprint protection.
 - **Duplicate tab** with a keyboard shortcut.
+- **Tab bar colour** (off until you turn it on): Firefox's tabs, toolbar and bookmarks bar take the colour of the top of each website, including dark-mode switches and scrolling. Turn it off per site.
 - **Check-up** of Firefox's own privacy settings, with where to change each one.
 
 On install it hides your local IP and blocks click pings. Both are switches you can turn off.
