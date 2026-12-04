@@ -66,6 +66,6 @@ Open an issue on the [Issues page](https://github.com/TimWJT/more-settings-for-f
 
 ## Licence
 
-All Rights Reserved. The source is public so it can be read and reviewed. See [LICENSE](LICENSE).
+Mozilla Public License 2.0. See [LICENSE](LICENSE).
 
 Not affiliated with Mozilla.

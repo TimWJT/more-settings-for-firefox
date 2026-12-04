@@ -79,7 +79,7 @@ model) claimed several of these were impossible; it was wrong.
 ## Tab bar colour (1.1.0, 2026-12-03)
 
 Off by default. Written from scratch; Tim used Adaptive Tab Bar Colour (MIT) as the demo of the look he wants,
-but none of its code was read or copied, so the add-on stays All Rights Reserved.
+but none of its code was read or copied, so none of its MIT code is in this add-on (MPL-2.0 since 2026-12-05).
 
 - **Look (Tim's pick, from his screenshots of that add-on):** tab strip, toolbar and bookmarks bar are all exactly
   the page colour; the open tab and the address bar are a gentle step darker (light pages) or lighter (dark pages).

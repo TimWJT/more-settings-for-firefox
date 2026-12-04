@@ -42,7 +42,7 @@ Privacy & Security, Tabs
 privacy, tracking, clean urls, user agent, popup blocker, duplicate tab, tab bar colour, theme
 
 ## License
-All Rights Reserved (matches the LICENSE file).
+Mozilla Public License 2.0 (matches the LICENSE file).
 
 ## Support website
 https://github.com/TimWJT/more-settings-for-firefox
