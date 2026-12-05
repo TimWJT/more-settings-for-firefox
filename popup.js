@@ -86,7 +86,11 @@ function sitePanel() {
     const msg = h('span', { class: 'reload-msg', role: 'status', 'aria-live': 'polite' });
     const btn = h('button', {
       type: 'button', class: 'btn primary reload-btn',
-      onclick: async (e) => { e.currentTarget.disabled = true; await reload(); window.close(); },
+      onclick: async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        try { await reload(); window.close(); } finally { b.disabled = false; }
+      },
     }, 'Reload page');
     const el = h('div', { class: 'reload-bar', hidden: true }, msg, btn);
     el.show = (text) => { msg.textContent = text || ''; el.hidden = !text; };
@@ -98,28 +102,41 @@ function sitePanel() {
   const startPaused = onList(current.pausedSites);
   let paused = startPaused;
   const label = (off) => (off ? 'Off for this site' : 'On for this site');
+  const siteName = h('p', { class: 'site-name' }, paused ? matchOf(current.pausedSites) : host);
   const text = h('span', { class: 'big-text' }, label(paused));
   const siteReload = reloadBar(() => reloadTab(!paused));
   const list = h('div', { class: 'checkup' });
+  let siteControls = null;
+  const syncPaused = () => {
+    siteName.textContent = paused ? (matchOf(current.pausedSites) || host) : host;
+    if (siteControls) {
+      siteControls.inert = paused;
+      siteControls.classList.toggle('site-paused', paused);
+    }
+  };
   const bigSwitch = h('button', {
     type: 'button', role: 'switch', class: 'big-switch', 'aria-checked': String(!paused),
     'aria-label': `This add-on on ${host}`,
     onclick: async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
-      paused = !paused;
-      btn.setAttribute('aria-checked', String(!paused));
-      text.textContent = label(paused);
-      const sites = current.pausedSites.filter((s) => !covers(s));
-      if (paused) sites.push(host);
-      current.pausedSites = sites;
-      await browser.runtime.sendMessage({ type: 'saveSites', changes: { pausedSites: sites } });
-      // Only ask for a reload when something on this page can't change without one.
-      const reload = paused !== startPaused && await reloadNeeded(!paused);
-      siteReload.show(!reload ? '' : paused ? 'Reload to finish turning it off.' : 'Reload to finish turning it on.');
-      if (paused !== startPaused || paused) list.hidden = true;
-      else refreshActivity();
-      btn.disabled = false;
+      try {
+        paused = !paused;
+        btn.setAttribute('aria-checked', String(!paused));
+        text.textContent = label(paused);
+        const sites = current.pausedSites.filter((s) => !covers(s));
+        if (paused) sites.push(host);
+        current.pausedSites = sites;
+        syncPaused();
+        await browser.runtime.sendMessage({ type: 'saveSites', changes: { pausedSites: sites } });
+        // Only ask for a reload when something on this page can't change without one.
+        const reload = paused !== startPaused && await reloadNeeded(!paused);
+        siteReload.show(!reload ? '' : paused ? 'Reload to finish turning it off.' : 'Reload to finish turning it on.');
+        if (paused !== startPaused || paused) list.hidden = true;
+        else refreshActivity();
+      } finally {
+        btn.disabled = false;
+      }
     },
   }, text, h('span', { class: 'knob', 'aria-hidden': 'true' }));
 
@@ -148,7 +165,7 @@ function sitePanel() {
   refreshActivity();
 
   const top = h('section', { class: 'site', 'aria-label': 'This site' },
-    h('p', { class: 'site-name' }, paused ? matchOf(current.pausedSites) : host),
+    siteName,
     bigSwitch,
     siteReload,
     list);
@@ -172,7 +189,7 @@ function sitePanel() {
       if (!level()) return;
       await setLevel(on ? 'all' : 'popups');
       // Turning it off: put back what "all" hid or unstuck, then hide only the pop-ups again.
-      runOnPage((lvl) => { if (lvl !== 'all') window.msfPopups?.stop(); return window.msfPopups?.start(lvl, true); }, on ? 'all' : 'popups');
+      runOnPage((lvl) => { if (lvl !== 'all') window.msfPopups?.stop(); return window.msfPopups?.start(lvl, true); }, on ? 'all' : 'popups').catch(() => {});
     },
   });
   all.input.disabled = !level();
@@ -257,7 +274,10 @@ function sitePanel() {
       },
     })) : null;
 
-  return [top, popups, chrome, ...(colour ? [colour] : []), broken];
+  siteControls = h('div', { class: 'site-controls' }, popups, chrome, ...(colour ? [colour] : []));
+  syncPaused();
+
+  return [top, siteControls, broken];
 }
 
 // ---------- Links ----------
@@ -487,7 +507,6 @@ function render() {
 // Nothing reloads by itself; a Reload page button appears for the page you're on.
 function setupPower() {
   const startOn = current.enabled !== false;
-  const pausedHere = !!host && onList(current.pausedSites);
   let reload = false;
   const show = (on) => {
     $('power').setAttribute('aria-checked', String(on));
@@ -508,12 +527,13 @@ function setupPower() {
     show(on);
     await save({ enabled: on });
     // Paused on this site anyway: the page doesn't change either way.
+    const pausedHere = !!host && onList(current.pausedSites);
     if (on !== startOn && !pausedHere) { reload = await reloadNeeded(on); show(on); }
   });
   $('off-reload').addEventListener('click', async (e) => {
-    e.currentTarget.disabled = true;
-    await reloadTab(current.enabled !== false);
-    window.close();
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try { await reloadTab(current.enabled !== false); window.close(); } finally { btn.disabled = false; }
   });
 }
 

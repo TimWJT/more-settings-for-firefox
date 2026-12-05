@@ -19,12 +19,11 @@ For the plain-English explanation for Tim, see EXPLAINED.md. Tests and speed ben
 | Link cleaning (params, redirects, AMP), with the icon number + undo | Firefox only strips a few params and never `utm_`. Undo exists because a cleaned link is the one feature on by default that could break a site |
 | Pop-up remover: **per site, off by default** | It guesses, so it can hide real content. Tim isn't bothered by cookie banners |
 | Pretend to be Chrome: per site | Rarely needed, but nothing else fixes "Firefox not supported" |
-| Hide local IP (WebRTC) + block click pings: on | Fixes real leaks, no visible downside |
+| Hide local IP (WebRTC), block click pings, stop background preloading: on | Fixes real leaks and speculative connections, no visible downside |
 | Strong fingerprinting (resistFingerprinting): off | Wrong time zone, no dark mode on sites, breakage. ETP Strict already has the lighter version |
 | Duplicate tab: Alt+Shift+D, **only a shortcut recorder** in the popup, stays on the current tab | Tim's choice: no buttons, no other tab commands |
 | Dropped: server country flag | Rarely useful (CDNs show the nearest copy), 5 MB database, extra permissions |
 | Dropped: forget this site | Firefox has it: padlock › Clear cookies and site data |
-| Dropped: don't pre-load links | Makes pages slower; Tim prefers speed |
 | Dropped: strict WebRTC (VPN/proxy only) | Breaks video calls without a VPN |
 | Dropped: local-network guard (Port Authority) | Firefox 153+ asks before sites reach the local network |
 | Dropped: tracker lists, malware lists, NoScript, CanvasBlocker, Decentraleyes, UA switcher, FoxyProxy | Covered by uBlock / ETP Strict, or not privacy features. See README "What was left out" |

@@ -30,7 +30,7 @@
   getter(nav, 'userAgent', ua);
   getter(nav, 'appVersion', ua.replace('Mozilla/', ''));
   getter(nav, 'vendor', 'Google Inc.');
-  getter(nav, 'platform', mac ? 'MacIntel' : android ? 'Linux armv81' : linux ? 'Linux x86_64' : 'Win32');
+  getter(nav, 'platform', mac ? 'MacIntel' : android ? 'Linux armv8l' : linux ? 'Linux x86_64' : 'Win32');
   // Firefox-only properties: Chrome doesn't have them at all.
   for (const name of ['oscpu', 'buildID']) {
     try { delete nav[name]; } catch { /* locked */ }

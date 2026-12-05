@@ -89,6 +89,7 @@ browser.webRequest.onErrorOccurred.addListener(async (details) => {
 browser.menus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'copy-clean-link' || !info.linkUrl) return;
   if (!settings) await settingsReady;
+  if (!settings.enabled) return;
   const { url, notes } = msfCleanFullyWithNotes(info.linkUrl, settings);
   let ok = true;
   try { await navigator.clipboard.writeText(url); } catch { ok = false; }
@@ -177,7 +178,7 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   const tcLook = tab.active && (change.status === 'complete' || (change.url && tab.status === 'complete'));
   if (!tcLook && change.status !== 'loading') return;
   await settingsReady;
-  if (!settings.tabColour) return;
+  if (!settings.enabled || !settings.tabColour) return;
   // Look again once the page has loaded, or after a single-page site changed its address.
   if (tcLook) tcSoon(tab.windowId, change.url ? 300 : 0);
   // A new page in the tab: its script has to say hello again before it counts as there, and the old page's
@@ -187,7 +188,10 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
     if (v) browser.storage.session.set({ [TC_KEY(tabId)]: { ...v, script: false, meta: null, x: 0, y: 0, rgb: null } });
   });
 }, { properties: ['url', 'status'] });
-browser.tabs.onRemoved.addListener((tabId) => browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId), TC_KEY(tabId)]));
+browser.tabs.onRemoved.addListener((tabId, info) => {
+  browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId), TC_KEY(tabId)]);
+  if (!info.isWindowClosing) settingsReady.then(() => { if (settings.enabled && settings.tabColour) tcSoon(info.windowId, 60); });
+});
 
 const updateAllBadges = () => browser.tabs.query({ discarded: false }).then((tabs) => tabs.forEach((t) => updateBadge(t.id, t.url)));
 
@@ -323,7 +327,7 @@ const TC_GAP = 400;
 // Off for this tab: feature off, add-on off, site paused, or tab colour turned off for the site.
 // Firefox's own pages (new tab, settings, add-ons) always keep Firefox's normal colours, which they're made for.
 function tcOnFor(url) {
-  if (!settings.enabled || !settings.tabColour || !/^(https?|file):/.test(url || '')) return false;
+  if (!settings.enabled || !settings.tabColour || !/^https?:/.test(url || '')) return false;
   const host = hostOf(url);
   return !(onSite(settings.pausedSites, host) || onSite(settings.tabColourOffSites, host));
 }
@@ -466,7 +470,7 @@ async function tcRefresh(windowId) {
 }
 
 function tcSoon(windowId, ms = 120) {
-  if (settings && !settings.tabColour) return;
+  if (settings && (!settings.enabled || !settings.tabColour)) return;
   clearTimeout(tcTimers.get(windowId));
   // At most one picture every TC_GAP ms per window, however often a page says it changed.
   const wait = Math.max(ms, (tcLast.get(windowId) || 0) + TC_GAP - Date.now());
@@ -558,7 +562,7 @@ async function duplicateTabs() {
 }
 
 browser.commands.onCommand.addListener((command) => {
-  if (command === 'duplicate-tab') duplicateTabs();
+  if (command === 'duplicate-tab') duplicateTabs().catch((e) => console.warn(e));
 });
 
 const SITE_KEYS = ['popupSites', 'chromeSites', 'pausedSites', 'tabColourOffSites'];

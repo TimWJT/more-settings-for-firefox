@@ -24,8 +24,9 @@
   let bodyText = 0;   // page text length, measured once per scan
   const changes = []; // [element, property, old value, old priority] for undo
 
+  const NAV_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', ' ', 'Space', 'Home', 'End']);
   addEventListener('pointerdown', () => { lastUserAction = Date.now(); }, true);
-  addEventListener('keydown', () => { lastUserAction = Date.now(); }, true);
+  addEventListener('keydown', (e) => { if (!NAV_KEYS.has(e.key) && e.code !== 'Space') lastUserAction = Date.now(); }, true);
 
   function setStyle(el, prop, value) {
     changes.push([el, prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
@@ -70,8 +71,6 @@
     if (cs.position !== 'fixed' && cs.position !== 'sticky') return null;
     if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return null;
     if (document.fullscreenElement && (el.contains(document.fullscreenElement) || document.fullscreenElement.contains(el))) return null;
-    // Something that appeared soon after you clicked or typed is probably a menu or dialog you opened.
-    if (Date.now() - lastUserAction < 4000) return null;
 
     const r = el.getBoundingClientRect();
     const area = visibleArea(r);
@@ -177,6 +176,8 @@
 
   function scanSome(nodes) {
     if (!level || !document.body) return;
+    // Something that appeared soon after you clicked or typed is probably a menu or dialog you opened.
+    if (Date.now() - lastUserAction < 4000) return;
     bodyText = -1;
     const actions = [];
     let n = 0;
@@ -272,11 +273,16 @@
   // Turning the add-on off (everywhere or on this site) puts hidden pop-ups back straight away, no reload.
   // Turning it back on hides them again. A one-off "Hide pop-ups now" on an unlisted site is left alone.
   browser.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !('enabled' in changes || 'pausedSites' in changes)) return;
+    if (area !== 'local' || !('enabled' in changes || 'pausedSites' in changes || 'popupSites' in changes)) return;
+    const wasListed = changes.popupSites?.oldValue ? !!onList(changes.popupSites.oldValue) : false;
     browser.storage.local.get({ enabled: true, popupSites: {}, pausedSites: [] }).then(({ enabled, popupSites, pausedSites }) => {
       if (!enabled || onList(pausedSites)) { if (level) stop(); return; }
       const lvl = onList(popupSites);
-      if (lvl && lvl !== level) start(lvl, true);
+      if (!lvl) { if (wasListed && level) stop(); return; }
+      if (lvl !== level) {
+        if (level === 'all' && lvl !== 'all') stop();
+        start(lvl, true);
+      }
     });
   });
 

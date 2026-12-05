@@ -6,6 +6,7 @@
   if (window.msfTabColour) { window.msfTabColour(0); return; }  // injected twice: just send again
 
   let timer = 0;
+  let raf = 0;
   let shown = false;  // this tab just came to the front: the add-on shows its last colour at once
   const off = new AbortController();
   const on = { signal: off.signal };
@@ -20,13 +21,14 @@
   };
   // Turned off (the feature, the add-on or this site): stop listening until it's added again.
   const stop = () => {
-    off.abort(); mo.disconnect(); metaMo.disconnect(); metaAttrMo.disconnect(); clearTimeout(timer);
+    off.abort(); mo.disconnect(); metaMo.disconnect(); metaAttrMo.disconnect(); clearTimeout(timer); cancelAnimationFrame(raf);
     delete window.msfTabColour;
   };
   const post = (msg) => browser.runtime.sendMessage({ type: 'tabColour', ...msg })
     .then((r) => { if (r?.stop) stop(); }, () => {});
   const send = () => {
     timer = 0;
+    raf = 0;
     if (document.hidden) return;
     // The add-on's picture is measured from the top of the document, so it needs to know how far down you are.
     post({ meta: themeColour(), x: scrollX, y: scrollY, shown });
@@ -35,7 +37,8 @@
   // Waits for a quiet moment and the next painted frame, so a burst of changes sends once.
   const soon = (ms = 150) => {
     clearTimeout(timer);
-    timer = setTimeout(() => requestAnimationFrame(send), ms);
+    cancelAnimationFrame(raf);
+    timer = setTimeout(() => { raf = requestAnimationFrame(send); }, ms);
   };
   window.msfTabColour = soon;
   soon(0);
@@ -47,7 +50,7 @@
   // Tab switches: the add-on has no tab-switch listener (it would wake it for every user on every switch).
   // Leaving says so too, in case the next tab is one of Firefox's own pages, where no script runs.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { clearTimeout(timer); post({ hidden: true }); } else { shown = true; soon(0); }
+    if (document.hidden) { clearTimeout(timer); cancelAnimationFrame(raf); post({ hidden: true }); } else { shown = true; soon(0); }
   }, on);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => soon(), on);
 

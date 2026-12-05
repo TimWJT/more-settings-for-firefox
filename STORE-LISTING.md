@@ -17,12 +17,12 @@ The Firefox settings you wish it had, in one small add-on. Made to sit next to u
 - **Remove pop-ups** on the sites you choose: cookie walls, sign-up boxes, scroll lock
 - **Pretend to be Chrome** on sites that say Firefox isn't supported
 - **See everything it changed**: a number on the icon, one-click undo and a pause switch per site
-- **Hidden privacy settings**: hide your local IP, block click pings, strong fingerprint protection
+- **Hidden privacy settings**: hide your local IP, block click pings, stop background preloading, strong fingerprint protection
 - **Duplicate tab** with Alt+Shift+D
 - **Tab bar colour** (off until you turn it on): Firefox's tabs and toolbar take each website's colour, so the browser and the page look like one
 - **Check-up** of Firefox's own privacy settings
 
-On install it hides your local IP from WebRTC and blocks click pings. Both are switches you can turn off.
+On install it hides your local IP from WebRTC, blocks click pings, and stops background preloading. All three are switches you can turn off.
 
 No data collected. Nothing is sent anywhere. Not affiliated with Mozilla.
 
