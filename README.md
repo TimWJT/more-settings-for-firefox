@@ -61,7 +61,7 @@ Open an issue on the [Issues page](https://github.com/TimWJT/more-settings-for-f
 
 - Run from source: open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…** and pick `manifest.json`.
 - Build: `npx web-ext build`. Lint: `npx web-ext lint`.
-- How each part works is in [EXPLAINED.md](EXPLAINED.md). Design notes are in [NOTES.md](NOTES.md).
+- How each part works is in [docs/EXPLAINED.md](docs/EXPLAINED.md). Design notes are in [docs/NOTES.md](docs/NOTES.md).
 - All code is written from scratch.
 
 ## Licence
