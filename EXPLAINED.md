@@ -100,23 +100,31 @@ Since then Firefox has built most of it in:
 - **How:** links can carry a hidden "ping" that reports each click to a tracking address. This turns that off in Firefox.
 - **Pros:** less click tracking. **Cons:** none noticeable.
 
-### Strong fingerprint protection (off by default)
+### Stop background preloading
+- **How:** Firefox normally guesses which links you'll click next and connects to those sites (or looks up their addresses) before you click. This turns that off.
+- **Pros:** sites you never visit don't learn your IP address from a guessed connection. **Cons:** a page you do click can start a few milliseconds later.
+
+### Block fingerprinting (strong) (off by default)
 - **How:** turns on Firefox's strongest anti-fingerprinting mode (the one Tor Browser uses). Sites see UTC time, light mode and a standard window size, so you look like everyone else using it.
 - **Cons:** clocks on sites show the wrong time zone, dark mode stops working on sites, some sites break. Strict mode already has a lighter version, which is enough for most people.
 
 ### Tabs
 - **Alt+Shift+D** duplicates the tab (or all selected tabs) and keeps you on the tab you were on. Change the keys in the popup (Tabs › Shortcut).
 
+### Tab bar colour (off by default)
+- **How:** Firefox's tabs, toolbar and bookmarks bar take the colour of the page you're looking at, so the browser and the website look like one surface. The add-on takes a tiny picture of the top strip of the visible tab, finds its most common colour and colours that window's bar. The picture is read and thrown away straight away. Optionally it uses the site's own theme colour instead, when the site has one.
+- **Firefox's own pages** (new tab, settings) keep Firefox's normal colours. You can turn it off for one site from the popup's This site tab.
+- **Costs nothing when off:** nothing runs on pages or tab switches until you turn it on.
+
 ### Seeing what it did, and turning it off
-- **The number on the icon** counts what the add-on changed on the current page (a cleaned link, pop-up remover, Chrome mode). No number means it did nothing there.
-- **Pause on this site** (the big On/Off switch at the top of the popup) turns link cleaning, pop-up removal and Chrome mode off for that site. The icon then says **off**. The Privacy tab settings (local IP, click pings, strong protection) are Firefox-wide, so they stay on; switch them off there if a site needs it.
+- **The number on the icon** counts what the add-on changed on the current page (a cleaned link, pop-up remover, Chrome mode). No number means it did none of those there. It doesn't count the Firefox-wide privacy settings or the tab bar colour, which apply everywhere and are listed in the popup.
+- **Pause on this site** (the big On/Off switch at the top of the popup) turns link cleaning, pop-up removal and Chrome mode off for that site. The icon then says **off**. The Privacy tab settings (local IP, click pings, background preloading, strong fingerprinting) are Firefox-wide, so they stay on; switch them off there if a site needs it.
 - **On everywhere** (the pill right of the title) turns the whole add-on off on every site, and hands the privacy settings back to Firefox. Click it again to turn everything back on.
 - **Something broken?** at the bottom of the popup lists the three things to check, in order: this add-on, uBlock Origin's power button, Firefox's shield icon.
 
 ### Left out on purpose
 - **Server country flag** (Flagfox): big sites use servers all over the world, so it mostly shows the nearest copy. Rarely useful.
 - **Forget this site**: Firefox already has it. Click the **padlock** left of the address › **Clear cookies and site data**.
-- **Don't pre-load links**: makes pages open slower, and speed matters more.
 
 ### Check-up
 - Reads Firefox's own settings and shows a tick or a fix for each: Strict tracking protection, cookie protection, HTTPS-Only, and "Tell websites not to sell or share my data". Firefox doesn't let add-ons change these, so it tells you where to click.

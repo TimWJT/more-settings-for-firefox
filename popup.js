@@ -286,7 +286,7 @@ function linksPanel() {
     wide('Clean links',
       switchRow({ key: 'cleanParams', label: 'Remove tracking from links', hint: 'utm_, fbclid, gclid, Spotify and YouTube si= and about 60 more' }),
       switchRow({ key: 'unwrapRedirects', label: 'Skip redirect links', hint: 'Google, Facebook, Instagram, YouTube, Reddit, Steam, Bing and DuckDuckGo go straight to the site. This also skips their "you are leaving" warning pages' }),
-      switchRow({ key: 'unwrapAmp', label: 'Real pages instead of AMP', hint: 'Google AMP links open the original page' }),
+      switchRow({ key: 'unwrapAmp', label: 'Open real pages, not AMP', hint: 'Google AMP links open the original page' }),
       switchRow({ key: 'cleanLinkMenu', label: 'Copy clean link', hint: 'Right-click any link to copy it without tracking' })),
   ];
 }
@@ -313,7 +313,7 @@ function privacyPanel() {
       switchRow({ key: 'blockPrefetch', label: 'Stop background preloading', hint: 'Firefox won\'t connect to links you haven\'t clicked yet' }),
       controlNote(p.network.networkPredictionEnabled)),
     card('Fingerprinting',
-      switchRow({ key: 'resistFingerprinting', label: 'Strong protection', tag: 'can break sites', hint: 'Sites see UTC time, light mode and a standard window size, so you look like everyone else' }),
+      switchRow({ key: 'resistFingerprinting', label: 'Block fingerprinting (strong)', tag: 'can break sites', hint: 'Sites see UTC time, light mode and a standard window size, so you look like everyone else' }),
       controlNote(p.websites.resistFingerprinting)),
   ];
 }

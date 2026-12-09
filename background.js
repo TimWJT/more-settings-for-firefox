@@ -25,6 +25,11 @@ const ACT_KEY = (tabId) => `act${tabId}`;
 // Kept in storage.session so it survives this page being unloaded in between.
 const BYPASS_KEY = (tabId) => `bypass${tabId}`;
 const setBypass = (tabId, ms) => browser.storage.session.set({ [BYPASS_KEY(tabId)]: Date.now() + ms });
+// tabId -> the address a cleaned link is on its way to, followed through the site's own server redirects
+// (google.com/url?q=bit.ly/x -> bit.ly -> news.com), so the page it ends up on keeps its badge and undo even
+// when that's another site. Memory only: it lasts one navigation (a second or two). If this page was unloaded
+// in between, the same-site check in tabs.onUpdated still works as before.
+const cleanedHop = new Map();
 
 async function finishCleanNavigation(details, next) {
   const key = ACT_KEY(details.tabId), bkey = BYPASS_KEY(details.tabId);
@@ -40,10 +45,12 @@ async function finishCleanNavigation(details, next) {
   // Loop guard: if the site keeps adding the parameter back, stop cleaning this tab for a bit,
   // and forget the last cleaning so the page that loads now isn't shown as cleaned.
   if (count > 4) {
+    cleanedHop.delete(details.tabId);
     await setBypass(details.tabId, 15000);
     await browser.storage.session.remove(key);
     return {};
   }
+  cleanedHop.set(details.tabId, next.url);
   await browser.storage.session.set({
     [key]: {
       from: chained ? prev.from : details.url,
@@ -79,11 +86,19 @@ browser.webRequest.onBeforeRequest.addListener(cleanNavigation, { urls: ['http:/
 // If a cleaned navigation is aborted or fails before committing, clear its pending badge/undo record.
 browser.webRequest.onErrorOccurred.addListener(async (details) => {
   if (details.tabId < 0) return;
+  const hop = cleanedHop.get(details.tabId);
   const key = ACT_KEY(details.tabId);
   const act = (await browser.storage.session.get(key))[key];
-  if (act && act.page === null && (details.url === act.url || details.url === act.from)) {
+  if (act && act.page === null && (details.url === act.url || details.url === act.from || (hop && details.url === hop))) {
+    cleanedHop.delete(details.tabId);
     await browser.storage.session.remove(key);
   }
+}, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
+// The cleaned address redirected on (a link shortener, http -> https): follow it. Only the exact address the
+// cleaned link is heading to counts, so a later, unrelated page in the tab never inherits the record.
+// No storage here: a Map lookup, and only for tabs with a cleaned link in flight.
+browser.webRequest.onBeforeRedirect.addListener((details) => {
+  if (details.tabId >= 0 && cleanedHop.get(details.tabId) === details.url) cleanedHop.set(details.tabId, details.redirectUrl);
 }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
 
 browser.menus.onClicked.addListener(async (info, tab) => {
@@ -94,8 +109,11 @@ browser.menus.onClicked.addListener(async (info, tab) => {
   let ok = true;
   try { await navigator.clipboard.writeText(url); } catch { ok = false; }
   // Always say what happened, so a link that works differently once shared isn't a mystery.
+  // All three link cleaners switched off: say so, rather than claiming the link had no tracking.
+  const cleaningOff = !settings.cleanParams && !settings.unwrapRedirects && !settings.unwrapAmp;
   const title = !ok ? "Couldn't copy the link" : notes.length ? 'Copied clean link' : 'Copied link';
-  const detail = !ok ? 'Try again.' : notes.length ? notes.join('. ') + '.' : 'It had no tracking to remove.';
+  const detail = !ok ? 'Try again.' : notes.length ? notes.join('. ') + '.'
+    : cleaningOff ? 'Link cleaning is off (Links tab), so nothing was removed.' : 'It had no tracking to remove.';
   if (tab?.id >= 0) browser.scripting.executeScript({ target: { tabId: tab.id }, func: showCopyToast, args: [title, detail] }).catch(() => {});
 });
 
@@ -132,48 +150,55 @@ function updateMenu() {
 
 // ---------- Badge: how many things this add-on is doing on the page ----------
 // The number on the toolbar icon. Hover it for the list; open the popup for details and undo.
-async function pageActivity(tabId, url) {
+// `act`: the tab's cleaned-link record when the caller has just read it (null = none), so it isn't read twice.
+async function pageActivity(tabId, url, act) {
   await settingsReady;
   const host = hostOf(url);
   const items = [];
   if (isPaused(host)) return { paused: true, items };
-  const act = (await browser.storage.session.get(ACT_KEY(tabId)))[ACT_KEY(tabId)];
+  if (act === undefined) act = (await browser.storage.session.get(ACT_KEY(tabId)))[ACT_KEY(tabId)];
   if (act?.page && act.page === url && Array.isArray(act.notes)) items.push(`Link cleaned: ${act.notes.join('; ')}`);
   if (onSite(Object.keys(settings.popupSites), host)) items.push('Pop-up remover is on');
   if (onSite(settings.chromeSites, host)) items.push('Pretending to be Chrome');
   return { paused: false, items };
 }
 
-async function updateBadge(tabId, url) {
-  const { paused, items } = await pageActivity(tabId, url);
+async function updateBadge(tabId, url, act) {
+  const { paused, items } = await pageActivity(tabId, url, act);
   const title = !settings.enabled
     ? 'More Settings for Firefox: off everywhere'
     : paused
     ? 'More Settings for Firefox: paused on this site'
     : items.length ? `More Settings for Firefox:\n• ${items.join('\n• ')}` : 'More Settings for Firefox: nothing changed on this page';
-  try {
-    await browser.action.setBadgeText({ tabId, text: paused ? 'off' : items.length ? String(items.length) : '' });
-    await browser.action.setBadgeBackgroundColor({ tabId, color: paused ? '#5b5b66' : '#8dd28d' });
-    await browser.action.setBadgeTextColor({ tabId, color: paused ? '#ffffff' : '#102010' });
-    await browser.action.setTitle({ tabId, title });
-  } catch { /* tab closed */ }
+  // All four at once (they don't depend on each other).
+  await Promise.all([
+    browser.action.setBadgeText({ tabId, text: paused ? 'off' : items.length ? String(items.length) : '' }),
+    browser.action.setBadgeBackgroundColor({ tabId, color: paused ? '#5b5b66' : '#8dd28d' }),
+    browser.action.setBadgeTextColor({ tabId, color: paused ? '#ffffff' : '#102010' }),
+    browser.action.setTitle({ tabId, title }),
+  ]).catch(() => {});  // tab closed
 }
 
 browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   if (tab.discarded) return;
+  let act;  // undefined: not read here, so updateBadge reads it
   if (change.url) {
     const key = ACT_KEY(tabId);
-    const act = (await browser.storage.session.get(key))[key];
+    const hop = cleanedHop.get(tabId);
+    cleanedHop.delete(tabId);
+    act = (await browser.storage.session.get(key))[key] || null;
     if (act) {
-      if (act.page === null && Date.now() - act.time < 30000 && sameSite(change.url, act.url)) {
+      // Where the cleaned link ended up: the same site, or wherever its server redirects led (see cleanedHop).
+      if (act.page === null && Date.now() - act.time < 30000 && (sameSite(change.url, act.url) || (hop && sameSite(change.url, hop)))) {
         act.page = change.url;  // the page the cleaned link ended up on
         await browser.storage.session.set({ [key]: act });
       } else if (act.page !== change.url) {
         await browser.storage.session.remove(key);  // you've moved on to another page
+        act = null;
       }
     }
   }
-  if (change.url || change.status === 'complete') updateBadge(tabId, tab.url);
+  if (change.url || change.status === 'complete') updateBadge(tabId, tab.url, act);
   // Tab bar colour. (Settings may still be loading when this event woke the page; waiting costs nothing then.)
   const tcLook = tab.active && (change.status === 'complete' || (change.url && tab.status === 'complete'));
   if (!tcLook && change.status !== 'loading') return;
@@ -189,8 +214,12 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   });
 }, { properties: ['url', 'status'] });
 browser.tabs.onRemoved.addListener((tabId, info) => {
+  cleanedHop.delete(tabId);
   browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId), TC_KEY(tabId)]);
-  if (!info.isWindowClosing) settingsReady.then(() => { if (settings.enabled && settings.tabColour) tcSoon(info.windowId, 60); });
+  // A closing window's tab bar colour bookkeeping goes with it. (No windows.onRemoved listener: it would wake
+  // this page for every user; the window's tabs being removed tells us anyway.)
+  if (info.isWindowClosing) tcForgetWindow(info.windowId);
+  else settingsReady.then(() => { if (settings.enabled && settings.tabColour) tcSoon(info.windowId, 60); });
 });
 
 const updateAllBadges = () => browser.tabs.query({ discarded: false }).then((tabs) => tabs.forEach((t) => updateBadge(t.id, t.url)));
@@ -438,7 +467,16 @@ async function tcApply(windowId, rgb) {
   try {
     if (rgb) await browser.theme.update(windowId, tcTheme(rgb));
     else await browser.theme.reset(windowId);
-  } catch { tcApplied.delete(windowId); }  // window closed
+  } catch { tcForgetWindow(windowId); }  // window closed
+}
+
+// A window closed: drop everything kept for it, so these maps don't grow over a long session.
+function tcForgetWindow(windowId) {
+  clearTimeout(tcTimers.get(windowId));
+  tcTimers.delete(windowId);
+  tcApplied.delete(windowId);
+  tcGen.delete(windowId);
+  tcLast.delete(windowId);
 }
 
 // Looks at the active tab of a window again and colours the bar.
@@ -545,17 +583,20 @@ async function duplicateTabs() {
   let anchor = tabs.filter((t) => !t.pinned).at(-1)?.id;
   let firstCopy = null, activeCopy = null;
   for (const tab of tabs) {
-    let copy;
-    if (tab.pinned) {
-      copy = await browser.tabs.duplicate(tab.id, { active: false });
-      await browser.tabs.update(copy.id, { pinned: true });
-    } else {
-      const index = (await browser.tabs.get(anchor)).index + 1;
-      copy = await browser.tabs.duplicate(tab.id, { index, active: false });
-      anchor = copy.id;
-    }
-    firstCopy ??= copy;
-    if (tab.active) activeCopy = copy;
+    // One tab that can't be copied (closed meanwhile, a special page) doesn't stop the others.
+    try {
+      let copy;
+      if (tab.pinned) {
+        copy = await browser.tabs.duplicate(tab.id, { active: false });
+        await browser.tabs.update(copy.id, { pinned: true });
+      } else {
+        const index = (await browser.tabs.get(anchor)).index + 1;
+        copy = await browser.tabs.duplicate(tab.id, { index, active: false });
+        anchor = copy.id;
+      }
+      firstCopy ??= copy;
+      if (tab.active) activeCopy = copy;
+    } catch (e) { console.warn('More Settings for Firefox: could not duplicate a tab', e); }
   }
   const target = activeCopy || firstCopy;
   if (!settings.dupBackground && target) await browser.tabs.update(target.id, { active: true });
@@ -601,9 +642,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       }
       Object.assign(settings, changes);
       await applyAll(['sites']);
-      await updateAllBadges();
+      if (BADGE_KEYS.some((k) => k in changes)) await updateAllBadges();
       if ('pausedSites' in changes) wakePopupTabs();
-      if ('pausedSites' in changes || 'tabColourOffSites' in changes) tcAll();
+      if (('pausedSites' in changes || 'tabColourOffSites' in changes) && settings.enabled && settings.tabColour) tcAll();
       return true;
     });
   }
@@ -647,6 +688,8 @@ function applyAll(parts = ['privacy', 'sites', 'menu']) {
 }
 
 const PRIVACY_KEYS = ['webrtcProtect', 'blockPing', 'blockPrefetch', 'resistFingerprinting'];
+// What the badge depends on (see pageActivity). Other settings never change it, so they don't redraw every tab's badge.
+const BADGE_KEYS = ['enabled', 'popupSites', 'chromeSites', 'pausedSites'];
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   settingsReady.then(() => {
@@ -661,22 +704,33 @@ browser.storage.onChanged.addListener((changes, area) => {
     if (SITE_KEYS.some((k) => k in changes)) parts.push('sites');
     if ('cleanLinkMenu' in changes) parts.push('menu');
     if ('tabColour' in changes) parts.push('sites');
-    if (parts.length) applyAll(parts).then(updateAllBadges);
+    const badges = BADGE_KEYS.some((k) => k in changes);
+    if (parts.length) applyAll(parts).then(() => badges && updateAllBadges());
     if ('enabled' in changes || 'pausedSites' in changes) wakePopupTabs();
     // (The popup's own site-list saves return above and run tcAll from saveSites.)
-    if ([...TC_KEYS, 'pausedSites', 'tabColourOffSites'].some((k) => k in changes)) tcAll();
+    // Tab colour off and staying off: nothing to recolour or reset, so no work on every window.
+    const tcOn = 'tabColour' in changes || (settings.tabColour && (settings.enabled || 'enabled' in changes));
+    if (tcOn && [...TC_KEYS, 'pausedSites', 'tabColourOffSites'].some((k) => k in changes)) tcAll();
   });
 });
 
-browser.runtime.onInstalled.addListener(() => applyAll().then(() => tcAllIfOn(true)));
-// Check the per-site scripts and rules are in place once per browser session (browser start, add-on
-// re-enabled or updated), not on every wake-up: storage.session is empty again after each of those.
+// Install and update set everything up, so the once-per-session check below has nothing left to do.
+let setUpThisWake = false;
+browser.runtime.onInstalled.addListener(() => {
+  setUpThisWake = true;
+  applyAll().then(() => { browser.storage.session.set({ sitesChecked: true }); tcAllIfOn(true); });
+});
+// Check the per-site scripts, rules and the "Copy clean link" menu are in place once per browser session
+// (browser start, add-on re-enabled in about:addons, or updated), not on every wake-up: storage.session is
+// empty again after each of those. Re-enabling fires neither onStartup nor onInstalled, and Firefox drops the
+// menu while the add-on is disabled, so this check puts the menu back too.
 // Measured: re-checking on every wake added ~25 ms to the first page load after the add-on had been idle.
 // It also waits a moment so it never competes with the page load that woke this page up.
-browser.runtime.onStartup.addListener(() => { applyAll(['menu']); tcAllIfOn(false); });
+let menuThisWake = false;
+browser.runtime.onStartup.addListener(() => { menuThisWake = true; applyAll(['menu']); tcAllIfOn(false); });
 setTimeout(async () => {
-  if ((await browser.storage.session.get('sitesChecked')).sitesChecked) return;
-  await applyAll(['sites']);
+  if (setUpThisWake || (await browser.storage.session.get('sitesChecked')).sitesChecked) return;
+  await applyAll(menuThisWake ? ['sites'] : ['sites', 'menu']);
   await browser.storage.session.set({ sitesChecked: true });
 }, 1500);
 // Website access granted later (from the popup's Allow button): set everything up now.

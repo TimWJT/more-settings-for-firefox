@@ -72,6 +72,11 @@ model) claimed several of these were impossible; it was wrong.
 - Pause, or Open original link, must reload the **original** link, not the cleaned one.
 - Loop guard: if a site keeps adding a stripped param back, stop cleaning that tab for 15 s after 4 rounds.
 - State that must survive the event page sleeping (the undo bypass) goes in `storage.session`, not memory.
+- A cleaned link that server-redirects to another site (`google.com/url?q=bit.ly/x` -> bit.ly -> news.com) keeps
+  its badge and undo: `webRequest.onBeforeRedirect` follows the exact address in flight (`cleanedHop`, memory only,
+  one navigation long). A cross-site page reached any other way still drops the record.
+- Re-enabling in about:addons fires neither `onStartup` nor `onInstalled`, and the menu is gone: the once-per-session
+  check re-applies `sites` and `menu`.
 - Only re-register scripts and rules when they actually changed, so a page loading at that moment never sees a gap.
 - `elementsFromPoint` skips `pointer-events: none` elements. Fine for pop-ups (they take clicks), but keep in mind.
 

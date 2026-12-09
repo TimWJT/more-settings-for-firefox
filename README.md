@@ -2,7 +2,7 @@
 
 A Firefox add-on with the privacy and tab extras that Firefox and uBlock Origin don't already do: clean links, remove pop-ups per site, pretend to be Chrome, hidden privacy settings and a duplicate-tab shortcut.
 
-**[Install from Firefox Add-ons](https://addons.mozilla.org/firefox/addon/more-settings-for-firefox/)** (Firefox 128 or later)
+**[Install from Firefox Add-ons](https://addons.mozilla.org/firefox/addon/more-settings-for-firefox/)** (Firefox 140 or later)
 
 ![Links tab: clean tracking out of links](screenshots/1-links.png)
 
@@ -49,7 +49,7 @@ Some features from other privacy add-ons were left out because Firefox or uBlock
 | Blocking JavaScript per site | uBlock Origin's `</>` switch |
 | HTTPS upgrade, Global Privacy Control | Firefox settings (see Check-up) |
 | Social button click-to-load | Enhanced Tracking Protection (Strict) |
-| Canvas noise | Enhanced Tracking Protection (Strict), or the Strong protection switch here |
+| Canvas noise | Enhanced Tracking Protection (Strict), or the "Block fingerprinting (strong)" switch here |
 | Blocking sites from scanning your network | Firefox 153+ asks before a site can reach your local network |
 | Forget this site | Firefox: padlock in the address bar > Clear cookies and site data |
 
