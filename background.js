@@ -30,6 +30,19 @@ const setBypass = (tabId, ms) => browser.storage.session.set({ [BYPASS_KEY(tabId
 // when that's another site. Memory only: it lasts one navigation (a second or two). If this page was unloaded
 // in between, the same-site check in tabs.onUpdated still works as before.
 const cleanedHop = new Map();
+// Which tabs have a cleaned-link record, so the badge doesn't read storage on every page change in every tab
+// (almost none have one). Read once per wake; only finishCleanNavigation adds records. Entries are only dropped
+// when the tab closes: a stale one just costs the read it always cost. null when storage couldn't be read: then
+// every tab is read as before.
+let actIndex = null;
+const actTabs = () => (actIndex ??= browser.storage.session.get(null).then(
+  (all) => new Set(Object.keys(all).filter((k) => /^act\d+$/.test(k)).map((k) => Number(k.slice(3)))),
+  () => null));
+const readAct = async (tabId) => {
+  const tabs = await actTabs();
+  if (tabs && !tabs.has(tabId)) return null;
+  return (await browser.storage.session.get(ACT_KEY(tabId)))[ACT_KEY(tabId)] || null;
+};
 
 async function finishCleanNavigation(details, next) {
   const key = ACT_KEY(details.tabId), bkey = BYPASS_KEY(details.tabId);
@@ -51,6 +64,7 @@ async function finishCleanNavigation(details, next) {
     return {};
   }
   cleanedHop.set(details.tabId, next.url);
+  (await actTabs())?.add(details.tabId);  // before the write, so a read that follows it is never skipped
   await browser.storage.session.set({
     [key]: {
       from: chained ? prev.from : details.url,
@@ -64,8 +78,13 @@ async function finishCleanNavigation(details, next) {
   return { redirectUrl: next.url };
 }
 
+// Every cleaner on: when even this finds nothing, no setting can (each cleaner only ever adds changes).
+const ALL_CLEANERS = { unwrapRedirects: true, unwrapAmp: true, cleanParams: true };
 function cleanNavigation(details) {
   if (details.method !== 'GET') return {};
+  // Woken up by this page load: answer the (nearly all) addresses with nothing to clean at once, instead of
+  // holding the page until the settings have loaded from disk.
+  if (!settings && !msfCleanOnce(details.url, ALL_CLEANERS)) return {};
   if (settings) {
     // Cheap checks first: most pages need no change and never allocate a Promise or touch storage.
     if (isPaused(hostOf(details.url))) return {};
@@ -84,8 +103,10 @@ function cleanNavigation(details) {
 }
 browser.webRequest.onBeforeRequest.addListener(cleanNavigation, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] }, ['blocking']);
 // If a cleaned navigation is aborted or fails before committing, clear its pending badge/undo record.
+// Only tabs with a cleaned link in flight (cleanedHop) can have a pending record, so every other failed or
+// stopped load (downloads, Esc, a click before the page finished) skips storage.
 browser.webRequest.onErrorOccurred.addListener(async (details) => {
-  if (details.tabId < 0) return;
+  if (details.tabId < 0 || !cleanedHop.has(details.tabId)) return;
   const hop = cleanedHop.get(details.tabId);
   const key = ACT_KEY(details.tabId);
   const act = (await browser.storage.session.get(key))[key];
@@ -156,7 +177,7 @@ async function pageActivity(tabId, url, act) {
   const host = hostOf(url);
   const items = [];
   if (isPaused(host)) return { paused: true, items };
-  if (act === undefined) act = (await browser.storage.session.get(ACT_KEY(tabId)))[ACT_KEY(tabId)];
+  if (act === undefined) act = await readAct(tabId);
   if (act?.page && act.page === url && Array.isArray(act.notes)) items.push(`Link cleaned: ${act.notes.join('; ')}`);
   if (onSite(Object.keys(settings.popupSites), host)) items.push('Pop-up remover is on');
   if (onSite(settings.chromeSites, host)) items.push('Pretending to be Chrome');
@@ -170,23 +191,33 @@ async function updateBadge(tabId, url, act) {
     : paused
     ? 'More Settings for Firefox: paused on this site'
     : items.length ? `More Settings for Firefox:\n• ${items.join('\n• ')}` : 'More Settings for Firefox: nothing changed on this page';
-  // All four at once (they don't depend on each other).
+  const text = paused ? 'off' : items.length ? String(items.length) : '';
+  // All at once (they don't depend on each other). An empty badge has no colours to show, so most pages
+  // (nothing changed) skip those two calls.
   await Promise.all([
-    browser.action.setBadgeText({ tabId, text: paused ? 'off' : items.length ? String(items.length) : '' }),
-    browser.action.setBadgeBackgroundColor({ tabId, color: paused ? '#5b5b66' : '#8dd28d' }),
-    browser.action.setBadgeTextColor({ tabId, color: paused ? '#ffffff' : '#102010' }),
+    browser.action.setBadgeText({ tabId, text }),
+    text && browser.action.setBadgeBackgroundColor({ tabId, color: paused ? '#5b5b66' : '#8dd28d' }),
+    text && browser.action.setBadgeTextColor({ tabId, color: paused ? '#ffffff' : '#102010' }),
     browser.action.setTitle({ tabId, title }),
   ]).catch(() => {});  // tab closed
 }
 
-browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
-  if (tab.discarded) return;
+// One tab's badge work runs in order, so a quick page's "complete" can't read the cleaned-link record before
+// the address change before it has saved it, and draw the badge without the link (or an older badge win).
+const badgeQueue = new Map();  // tabId -> its newest queued job
+function inOrder(tabId, job) {
+  const p = (badgeQueue.get(tabId) || Promise.resolve()).then(job).catch(() => {});
+  badgeQueue.set(tabId, p);
+  p.then(() => { if (badgeQueue.get(tabId) === p) badgeQueue.delete(tabId); });
+  return p;
+}
+
+// `hop`: where a cleaned link in this tab was heading (taken when the event came, see cleanedHop).
+async function badgeForChange(tabId, change, tab, hop) {
   let act;  // undefined: not read here, so updateBadge reads it
   if (change.url) {
     const key = ACT_KEY(tabId);
-    const hop = cleanedHop.get(tabId);
-    cleanedHop.delete(tabId);
-    act = (await browser.storage.session.get(key))[key] || null;
+    act = await readAct(tabId);
     if (act) {
       // Where the cleaned link ended up: the same site, or wherever its server redirects led (see cleanedHop).
       if (act.page === null && Date.now() - act.time < 30000 && (sameSite(change.url, act.url) || (hop && sameSite(change.url, hop)))) {
@@ -198,7 +229,16 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
       }
     }
   }
-  if (change.url || change.status === 'complete') updateBadge(tabId, tab.url, act);
+  await updateBadge(tabId, tab.url, act);
+}
+
+browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
+  if (tab.discarded) return;
+  if (change.url || change.status === 'complete') {
+    const hop = change.url ? cleanedHop.get(tabId) : undefined;
+    if (change.url) cleanedHop.delete(tabId);
+    inOrder(tabId, () => badgeForChange(tabId, change, tab, hop));
+  }
   // Tab bar colour. (Settings may still be loading when this event woke the page; waiting costs nothing then.)
   const tcLook = tab.active && (change.status === 'complete' || (change.url && tab.status === 'complete'));
   if (!tcLook && change.status !== 'loading') return;
@@ -215,6 +255,7 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
 }, { properties: ['url', 'status'] });
 browser.tabs.onRemoved.addListener((tabId, info) => {
   cleanedHop.delete(tabId);
+  actIndex?.then((tabs) => tabs?.delete(tabId));
   browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId), TC_KEY(tabId)]);
   // A closing window's tab bar colour bookkeeping goes with it. (No windows.onRemoved listener: it would wake
   // this page for every user; the window's tabs being removed tells us anyway.)
@@ -222,7 +263,7 @@ browser.tabs.onRemoved.addListener((tabId, info) => {
   else settingsReady.then(() => { if (settings.enabled && settings.tabColour) tcSoon(info.windowId, 60); });
 });
 
-const updateAllBadges = () => browser.tabs.query({ discarded: false }).then((tabs) => tabs.forEach((t) => updateBadge(t.id, t.url)));
+const updateAllBadges = () => browser.tabs.query({ discarded: false }).then((tabs) => tabs.forEach((t) => inOrder(t.id, () => updateBadge(t.id, t.url))));
 
 // ---------- Firefox privacy settings ----------
 async function applyPrivacy() {
@@ -500,9 +541,12 @@ async function tcRefresh(windowId) {
   const stale = (now) => tcGen.get(windowId) !== gen || now?.id !== tab.id || now.url !== tab.url || !tcOnFor(now.url);
   const [now] = await browser.tabs.query({ windowId, active: true }).catch(() => []);
   if (stale(now)) return;
-  // Read again just before writing, so what the page sent meanwhile (scroll position, theme-color) is kept.
-  const fresh = (await browser.storage.session.get(key))[key] || {};
-  await browser.storage.session.set({ [key]: { ...fresh, rgb } });
+  // Same colour as last time (most looks, e.g. after scrolling): nothing to save. Otherwise read again just
+  // before writing, so what the page sent meanwhile (scroll position, theme-color) is kept.
+  if (saved.rgb?.join() !== rgb.join()) {
+    const fresh = (await browser.storage.session.get(key))[key] || {};
+    await browser.storage.session.set({ [key]: { ...fresh, rgb } });
+  }
   if (stale(now)) return;
   await tcApply(windowId, rgb);
 }
