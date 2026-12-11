@@ -47,6 +47,9 @@ try:
     check("encoding kept", d.current_url == "https://example.com/?token=abc+def&name=a%20b~c", d.current_url)
     d.get("https://www.google.com/url?q=https://example.com/landed&sa=D"); time.sleep(2)
     check("unwrap google redirect", d.current_url.startswith("https://example.com/landed"), d.current_url)
+    # Hidden login with no query: removed by the DNR rule, not the webRequest listener (round 2, 2026-12-11)
+    d.get("https://paypal.com@example.com/login"); time.sleep(1.5)
+    check("hidden login removed", d.current_url == "https://example.com/login", d.current_url)
 
     # 2 privacy settings applied
     r = ext_js("""const p=browser.privacy; return JSON.stringify({

@@ -24,50 +24,83 @@ const ACT_KEY = (tabId) => `act${tabId}`;
 // "Open original link" (and the loop guard) stop cleaning in a tab for a few seconds.
 // Kept in storage.session so it survives this page being unloaded in between.
 const BYPASS_KEY = (tabId) => `bypass${tabId}`;
-const setBypass = (tabId, ms) => browser.storage.session.set({ [BYPASS_KEY(tabId)]: Date.now() + ms });
+// Hidden logins with no query (https://bank.com@evil.example/login) are removed by a DNR rule (rule 3 in
+// applySites), not by cleanNavigation, so Firefox doesn't hold every plain page load for this page (see
+// CLEAN_URLS). The bypass also stops that rule in the tab: a session "allow" rule (id = tab + 1) until it ends.
+const HIDDEN_LOGIN = '^https?://[^/?#]*@[^?]*$';
+const allowRuleId = (tabId) => tabId + 1;
+const allowTimers = new Map();  // tabId -> timer that removes its allow rule
+const setBypass = (tabId, ms) => Promise.all([
+  browser.storage.session.set({ [BYPASS_KEY(tabId)]: Date.now() + ms, bypassRules: true }),
+  browser.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [allowRuleId(tabId)],
+    addRules: [{ id: allowRuleId(tabId), priority: 2, action: { type: 'allow' },
+      condition: { regexFilter: HIDDEN_LOGIN, resourceTypes: ['main_frame'], tabIds: [tabId] } }],
+  }).then(() => {
+    clearTimeout(allowTimers.get(tabId));
+    allowTimers.set(tabId, setTimeout(() => {
+      allowTimers.delete(tabId);
+      browser.declarativeNetRequest.updateSessionRules({ removeRuleIds: [allowRuleId(tabId)] }).catch(() => {});
+    }, ms));
+  }, (e) => console.warn(e)),
+]);
+// Allow rules whose bypass ended while this page was asleep (their timer was lost): removed at the next wake.
+async function dropOldAllowRules() {
+  const rules = await browser.declarativeNetRequest.getSessionRules();
+  const stored = await browser.storage.session.get(rules.map((r) => BYPASS_KEY(r.id - 1)));
+  const old = rules.filter((r) => !((stored[BYPASS_KEY(r.id - 1)] || 0) > Date.now())).map((r) => r.id);
+  if (old.length) await browser.declarativeNetRequest.updateSessionRules({ removeRuleIds: old });
+  if (old.length === rules.length) await browser.storage.session.remove('bypassRules');
+}
 // tabId -> the address a cleaned link is on its way to, followed through the site's own server redirects
 // (google.com/url?q=bit.ly/x -> bit.ly -> news.com), so the page it ends up on keeps its badge and undo even
 // when that's another site. Memory only: it lasts one navigation (a second or two). If this page was unloaded
 // in between, the same-site check in tabs.onUpdated still works as before.
 const cleanedHop = new Map();
 // Which tabs have a cleaned-link record, so the badge doesn't read storage on every page change in every tab
-// (almost none have one). Read once per wake; only finishCleanNavigation adds records. Entries are only dropped
+// (almost none have one). Read once per wake; only recordCleaning adds records. Entries are only dropped
 // when the tab closes: a stale one just costs the read it always cost. null when storage couldn't be read: then
 // every tab is read as before.
-let actIndex = null;
-const actTabs = () => (actIndex ??= browser.storage.session.get(null).then(
-  (all) => new Set(Object.keys(all).filter((k) => /^act\d+$/.test(k)).map((k) => Number(k.slice(3)))),
-  () => null));
+// The same read also says which badge was set for all tabs this browser session (see setGlobalBadge).
+let sessionIndex = null;
+const readSession = () => (sessionIndex ??= browser.storage.session.get(null).then(
+  (all) => ({ act: new Set(Object.keys(all).filter((k) => /^act\d+$/.test(k)).map((k) => Number(k.slice(3)))), badge: all.globalBadge }),
+  () => ({ act: null, badge: null })));
+const actTabs = async () => (await readSession()).act;
 const readAct = async (tabId) => {
   const tabs = await actTabs();
   if (tabs && !tabs.has(tabId)) return null;
   return (await browser.storage.session.get(ACT_KEY(tabId)))[ACT_KEY(tabId)] || null;
 };
 
-async function finishCleanNavigation(details, next) {
-  const key = ACT_KEY(details.tabId), bkey = BYPASS_KEY(details.tabId);
+const recording = new Map();  // tabId -> its hidden-login record being saved (see onBeforeRedirect)
+// Saves what was cleaned in the tab (`from` -> next.url), for the badge and "Open original link".
+// false: don't clean (the tab's bypass is on, or the loop guard just turned it on).
+async function recordCleaning(tabId, from, next) {
+  await recording.get(tabId);  // a hidden-login record still being saved comes first (see onBeforeRedirect)
+  const key = ACT_KEY(tabId), bkey = BYPASS_KEY(tabId);
   const stored = await browser.storage.session.get([key, bkey]);
-  if ((stored[bkey] || 0) > Date.now()) return {};
+  if ((stored[bkey] || 0) > Date.now()) return false;
   const prev = stored[key];
   const now = Date.now();
   // A redirect that was skipped and then had tracking removed counts as one change.
   const chained = prev && prev.page === null && now - prev.time < 10000;
   // The page loaded and then sent you straight back to the same tracked address, or re-added a changing token on the same target.
-  const again = prev && (prev.from === details.url || prev.url === next.url) && now - prev.time < 10000;
+  const again = prev && (prev.from === from || prev.url === next.url) && now - prev.time < 10000;
   const count = chained || again ? (prev.count || 1) + 1 : 1;
   // Loop guard: if the site keeps adding the parameter back, stop cleaning this tab for a bit,
   // and forget the last cleaning so the page that loads now isn't shown as cleaned.
   if (count > 4) {
-    cleanedHop.delete(details.tabId);
-    await setBypass(details.tabId, 15000);
+    cleanedHop.delete(tabId);
+    await setBypass(tabId, 15000);
     await browser.storage.session.remove(key);
-    return {};
+    return false;
   }
-  cleanedHop.set(details.tabId, next.url);
-  (await actTabs())?.add(details.tabId);  // before the write, so a read that follows it is never skipped
+  cleanedHop.set(tabId, next.url);
+  (await actTabs())?.add(tabId);  // before the write, so a read that follows it is never skipped
   await browser.storage.session.set({
     [key]: {
-      from: chained ? prev.from : details.url,
+      from: chained ? prev.from : from,
       url: next.url,
       notes: chained ? [...new Set([...prev.notes, next.note])] : [next.note],
       time: now,
@@ -75,8 +108,9 @@ async function finishCleanNavigation(details, next) {
       count,
     },
   });
-  return { redirectUrl: next.url };
+  return true;
 }
+const finishCleanNavigation = async (details, next) => ((await recordCleaning(details.tabId, details.url, next)) ? { redirectUrl: next.url } : {});
 
 // Every cleaner on: when even this finds nothing, no setting can (each cleaner only ever adds changes).
 const ALL_CLEANERS = { unwrapRedirects: true, unwrapAmp: true, cleanParams: true };
@@ -101,7 +135,12 @@ function cleanNavigation(details) {
     return finishCleanNavigation(details, next);
   });
 }
-browser.webRequest.onBeforeRequest.addListener(cleanNavigation, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] }, ['blocking']);
+// Only addresses that can have something to clean: a query (tracking parameters, redirect links) or an AMP
+// address. Firefox holds every page load that matches until this answers, and wakes this page for it when it
+// was asleep (measured: +5.5 ms per page load, +46 ms after sleeping), so plain addresses never come here.
+// Hidden logins without a query are the one thing left out: the HIDDEN_LOGIN rule removes them.
+const CLEAN_URLS = ['*://*/*?*', '*://*/amp/*', '*://*.cdn.ampproject.org/*'];
+browser.webRequest.onBeforeRequest.addListener(cleanNavigation, { urls: CLEAN_URLS, types: ['main_frame'] }, ['blocking']);
 // If a cleaned navigation is aborted or fails before committing, clear its pending badge/undo record.
 // Only tabs with a cleaned link in flight (cleanedHop) can have a pending record, so every other failed or
 // stopped load (downloads, Esc, a click before the page finished) skips storage.
@@ -115,11 +154,27 @@ browser.webRequest.onErrorOccurred.addListener(async (details) => {
     await browser.storage.session.remove(key);
   }
 }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
+// The HIDDEN_LOGIN rule removed a hidden login: save it like any other cleaned link, so the badge and
+// "Open original link" show it.
+const hiddenLoginRe = new RegExp(HIDDEN_LOGIN);
 // The cleaned address redirected on (a link shortener, http -> https): follow it. Only the exact address the
 // cleaned link is heading to counts, so a later, unrelated page in the tab never inherits the record.
-// No storage here: a Map lookup, and only for tabs with a cleaned link in flight.
+// No storage here unless the rule acted: a Map lookup, and only for tabs with a cleaned link in flight.
 browser.webRequest.onBeforeRedirect.addListener((details) => {
-  if (details.tabId >= 0 && cleanedHop.get(details.tabId) === details.url) cleanedHop.set(details.tabId, details.redirectUrl);
+  const tabId = details.tabId;
+  if (tabId < 0) return;
+  if (hiddenLoginRe.test(details.url)) {
+    const next = msfStripUserinfo(details.url);
+    if (next?.url === details.redirectUrl) {
+      cleanedHop.set(tabId, next.url);  // at once, so the page it lands on is never missed
+      const p = recordCleaning(tabId, details.url, next)
+        .then((ok) => { if (!ok && cleanedHop.get(tabId) === next.url) cleanedHop.delete(tabId); }, () => {})
+        .finally(() => { if (recording.get(tabId) === p) recording.delete(tabId); });
+      recording.set(tabId, p);
+      return;
+    }
+  }
+  if (cleanedHop.get(tabId) === details.url) cleanedHop.set(tabId, details.redirectUrl);
 }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
 
 browser.menus.onClicked.addListener(async (info, tab) => {
@@ -184,16 +239,56 @@ async function pageActivity(tabId, url, act) {
   return { paused: false, items };
 }
 
+const OFF_TITLE = 'More Settings for Firefox: off everywhere';
+const NOTHING_TITLE = 'More Settings for Firefox: nothing changed on this page';
+// The badge every tab shows unless it has its own: "nothing changed" when on, "off" when off everywhere. Set
+// once per browser session (Firefox keeps it while the add-on runs; storage.session says it's done), so the
+// pages it fits (nearly all) need no badge calls of their own. Firefox clears a tab's own badge when it loads a
+// new page.
+let globalBadgeWant = null, globalBadgeJob = Promise.resolve();
+function setGlobalBadge(want) {
+  if (globalBadgeWant === want) return globalBadgeJob;
+  const first = globalBadgeWant === null;
+  globalBadgeWant = want;
+  globalBadgeJob = globalBadgeJob.then(async () => {
+    if (first && (await readSession()).badge === want) return;  // already set this browser session
+    const off = want === 'off';
+    await Promise.all([
+      browser.action.setBadgeText({ text: off ? 'off' : '' }),
+      browser.action.setBadgeBackgroundColor({ color: '#5b5b66' }),
+      browser.action.setBadgeTextColor({ color: '#ffffff' }),
+      browser.action.setTitle({ title: off ? OFF_TITLE : NOTHING_TITLE }),
+    ]);
+    await browser.storage.session.set({ globalBadge: want });
+  }).catch(() => {});
+  return globalBadgeJob;
+}
+// tabId -> false when the tab is known to show the badge above (true or missing: it may have its own).
+const tabOwnBadge = new Map();
+
 async function updateBadge(tabId, url, act) {
   const { paused, items } = await pageActivity(tabId, url, act);
   const title = !settings.enabled
-    ? 'More Settings for Firefox: off everywhere'
+    ? OFF_TITLE
     : paused
     ? 'More Settings for Firefox: paused on this site'
-    : items.length ? `More Settings for Firefox:\n• ${items.join('\n• ')}` : 'More Settings for Firefox: nothing changed on this page';
+    : items.length ? `More Settings for Firefox:\n• ${items.join('\n• ')}` : NOTHING_TITLE;
   const text = paused ? 'off' : items.length ? String(items.length) : '';
-  // All at once (they don't depend on each other). An empty badge has no colours to show, so most pages
-  // (nothing changed) skip those two calls.
+  await setGlobalBadge(settings.enabled ? 'on' : 'off');
+  if (title === NOTHING_TITLE || title === OFF_TITLE) {
+    // The all-tabs badge says the same: drop this tab's own one, unless it's known to have none.
+    if (tabOwnBadge.get(tabId) === false) return;
+    tabOwnBadge.set(tabId, false);
+    await Promise.all([
+      browser.action.setBadgeText({ tabId, text: null }),
+      browser.action.setBadgeBackgroundColor({ tabId, color: null }),
+      browser.action.setBadgeTextColor({ tabId, color: null }),
+      browser.action.setTitle({ tabId, title: null }),
+    ]).catch(() => {});  // tab closed
+    return;
+  }
+  tabOwnBadge.set(tabId, true);
+  // All at once (they don't depend on each other). An empty badge has no colours to show.
   await Promise.all([
     browser.action.setBadgeText({ tabId, text }),
     text && browser.action.setBadgeBackgroundColor({ tabId, color: paused ? '#5b5b66' : '#8dd28d' }),
@@ -215,6 +310,7 @@ function inOrder(tabId, job) {
 // `hop`: where a cleaned link in this tab was heading (taken when the event came, see cleanedHop).
 async function badgeForChange(tabId, change, tab, hop) {
   let act;  // undefined: not read here, so updateBadge reads it
+  await recording.get(tabId);
   if (change.url) {
     const key = ACT_KEY(tabId);
     act = await readAct(tabId);
@@ -255,7 +351,8 @@ browser.tabs.onUpdated.addListener(async (tabId, change, tab) => {
 }, { properties: ['url', 'status'] });
 browser.tabs.onRemoved.addListener((tabId, info) => {
   cleanedHop.delete(tabId);
-  actIndex?.then((tabs) => tabs?.delete(tabId));
+  sessionIndex?.then((s) => s.act?.delete(tabId));
+  tabOwnBadge.delete(tabId);
   browser.storage.session.remove([ACT_KEY(tabId), BYPASS_KEY(tabId), TC_KEY(tabId)]);
   // A closing window's tab bar colour bookkeeping goes with it. (No windows.onRemoved listener: it would wake
   // this page for every user; the window's tabs being removed tells us anyway.)
@@ -355,6 +452,12 @@ async function applySites() {
         // Requests the site makes to other servers, but not pages you open from it.
         const sub = ALL_TYPES.filter((t) => t !== 'main_frame' && t !== 'sub_frame');
         rules.push({ id: 2, priority: 1, action, condition: { initiatorDomains: chromeHosts, resourceTypes: sub, ...skip } });
+      }
+      // Hidden logins in addresses with no query (the rest go through cleanNavigation), when the cleaner
+      // that removes them is on (see msfCleanOnce). onBeforeRedirect saves each one for the badge and undo.
+      if (settings.enabled && (settings.unwrapRedirects || settings.cleanParams)) {
+        rules.push({ id: 3, priority: 1, action: { type: 'redirect', redirect: { transform: { username: '', password: '' } } },
+          condition: { regexFilter: HIDDEN_LOGIN, resourceTypes: ['main_frame'], ...(paused.length ? { excludedRequestDomains: paused } : {}) } });
       }
       const key = (list) => JSON.stringify([...list].sort((a, b) => a.id - b.id).map((r) => [r.id, r.priority, r.condition, r.action]));
       if (key(old) === key(rules)) return;
@@ -747,6 +850,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     if (PRIVACY_KEYS.some((k) => k in changes)) parts.push('privacy');
     if (SITE_KEYS.some((k) => k in changes)) parts.push('sites');
     if ('cleanLinkMenu' in changes) parts.push('menu');
+    if ('cleanParams' in changes || 'unwrapRedirects' in changes) parts.push('sites');  // the hidden-login rule
     if ('tabColour' in changes) parts.push('sites');
     const badges = BADGE_KEYS.some((k) => k in changes);
     if (parts.length) applyAll(parts).then(() => badges && updateAllBadges());
@@ -773,7 +877,9 @@ browser.runtime.onInstalled.addListener(() => {
 let menuThisWake = false;
 browser.runtime.onStartup.addListener(() => { menuThisWake = true; applyAll(['menu']); tcAllIfOn(false); });
 setTimeout(async () => {
-  if (setUpThisWake || (await browser.storage.session.get('sitesChecked')).sitesChecked) return;
+  const done = await browser.storage.session.get(['sitesChecked', 'bypassRules']);
+  if (done.bypassRules) dropOldAllowRules().catch(() => {});
+  if (setUpThisWake || done.sitesChecked) return;
   await applyAll(menuThisWake ? ['sites'] : ['sites', 'menu']);
   await browser.storage.session.set({ sitesChecked: true });
 }, 1500);
