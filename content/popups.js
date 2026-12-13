@@ -286,6 +286,6 @@
     });
   });
 
-  window.msfPopups = { start, stop, boot, count: () => hidden };
+  window.msfPopups = { start, stop, boot, count: () => hidden, level: () => level };
   boot();
 })();

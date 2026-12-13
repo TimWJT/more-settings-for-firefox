@@ -188,8 +188,14 @@ function sitePanel() {
     set: async (on) => {
       if (!level()) return;
       await setLevel(on ? 'all' : 'popups');
+      // The page's storage listener usually switches it first; only do it here if it hasn't (no double scan).
       // Turning it off: put back what "all" hid or unstuck, then hide only the pop-ups again.
-      runOnPage((lvl) => { if (lvl !== 'all') window.msfPopups?.stop(); return window.msfPopups?.start(lvl, true); }, on ? 'all' : 'popups').catch(() => {});
+      runOnPage((lvl) => {
+        const p = window.msfPopups;
+        if (!p || p.level?.() === lvl) return;
+        if (lvl !== 'all') p.stop();
+        return p.start(lvl, true);
+      }, on ? 'all' : 'popups').catch(() => {});
     },
   });
   all.input.disabled = !level();
