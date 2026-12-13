@@ -293,7 +293,7 @@ function linksPanel() {
       switchRow({ key: 'cleanParams', label: 'Remove tracking from links', hint: 'utm_, fbclid, gclid, Spotify and YouTube si= and about 60 more' }),
       switchRow({ key: 'unwrapRedirects', label: 'Skip redirect links', hint: 'Google, Facebook, Instagram, YouTube, Reddit, Steam, Bing and DuckDuckGo go straight to the site. This also skips their "you are leaving" warning pages' }),
       switchRow({ key: 'unwrapAmp', label: 'Open real pages, not AMP', hint: 'Google AMP links open the original page' }),
-      switchRow({ key: 'cleanLinkMenu', label: 'Copy clean link', hint: 'Right-click any link to copy it without tracking' })),
+      browser.menus ? switchRow({ key: 'cleanLinkMenu', label: 'Copy clean link', hint: 'Right-click any link to copy it without tracking' }) : null),
   ];
 }
 
@@ -347,6 +347,7 @@ function shortcutFrom(e) {
 }
 
 function tabsPanel() {
+  if (!browser.commands) return browser.theme ? [tabColourCard()] : [wide('Tabs', note('These controls need desktop Firefox.'))];
   const status = note('Click the box, then press the keys you want.');
   const box = h('button', { type: 'button', class: 'keybox', 'aria-label': 'Duplicate tab shortcut. Click, then press new keys.' }, '…');
   let recording = false;
@@ -395,7 +396,7 @@ function tabsPanel() {
       h('div', { class: 'keyrow' }, h('span', { class: 'name' }, 'Shortcut'), box, reset),
       status,
       switchRow({ key: 'dupBackground', label: 'Stay on this tab', hint: 'The copy opens next to it in the background. Select several tabs with Ctrl+click to copy them all.' })),
-    tabColourCard(),
+    ...(browser.theme ? [tabColourCard()] : []),
   ];
 }
 

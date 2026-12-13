@@ -22,14 +22,27 @@
   let timer = 0;
   let bootTimers = [];
   let bodyText = 0;   // page text length, measured once per scan
-  const changes = []; // [element, property, old value, old priority] for undo
+  // Undo can outlive thousands of replaced overlays. Keep originals only while the node lives.
+  const originals = new WeakMap();
+  const changed = new Set();
+  let nextSweep = 128;
 
   const NAV_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', ' ', 'Space', 'Home', 'End']);
   addEventListener('pointerdown', () => { lastUserAction = Date.now(); }, true);
   addEventListener('keydown', (e) => { if (!NAV_KEYS.has(e.key) && e.code !== 'Space') lastUserAction = Date.now(); }, true);
 
   function setStyle(el, prop, value) {
-    changes.push([el, prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
+    let props = originals.get(el);
+    if (!props) {
+      props = new Map();
+      originals.set(el, props);
+      if (changed.size >= nextSweep) {
+        for (const ref of changed) if (!ref.deref()) changed.delete(ref);
+        nextSweep = Math.max(128, changed.size * 2);
+      }
+      changed.add(new WeakRef(el));
+    }
+    if (!props.has(prop)) props.set(prop, [el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
     el.style.setProperty(prop, value, 'important');
   }
 
@@ -242,11 +255,17 @@
     for (const id of bootTimers) clearTimeout(id);
     bootTimers = [];
     pending = new Map();
-    for (const [el, prop, value, priority] of changes.reverse()) {
-      if (value) el.style.setProperty(prop, value, priority); else el.style.removeProperty(prop);
+    for (const ref of changed) {
+      const el = ref.deref();
+      if (!el) continue;
+      for (const [prop, [value, priority]] of [...originals.get(el)].reverse()) {
+        if (value) el.style.setProperty(prop, value, priority); else el.style.removeProperty(prop);
+      }
+      originals.delete(el);
       el.removeAttribute('data-msf');
     }
-    changes.length = 0;
+    changed.clear();
+    nextSweep = 128;
     const n = hidden;
     hidden = 0;
     return n;

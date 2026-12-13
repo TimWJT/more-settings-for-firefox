@@ -8,7 +8,24 @@ const settingsReady = browser.storage.local.get(MSF_DEFAULTS).then((s) => (setti
 
 // ---------- Site helpers ----------
 // True when host is one of the sites in the list, or a subdomain of one.
-const onSite = (sites, host) => !!host && sites.some((s) => host === s || host.endsWith('.' + s));
+// Storage updates replace whole lists. Cache by identity so a new list never uses a stale index.
+const siteIndexes = new WeakMap();
+function onSite(sites, host) {
+  if (!host) return false;
+  let index = siteIndexes.get(sites);
+  if (!index) {
+    const names = Array.isArray(sites) ? sites : Object.keys(sites);
+    index = names.length >= 64 ? new Set(names) : names;
+    siteIndexes.set(sites, index);
+  }
+  if (Array.isArray(index)) return index.some((s) => host === s || host.endsWith('.' + s));
+  for (;;) {
+    if (index.has(host)) return true;
+    const dot = host.indexOf('.');
+    if (dot < 0) return false;
+    host = host.slice(dot + 1);
+  }
+}
 const hostOf = (url) => { try { return new URL(url).hostname; } catch { return ''; } };
 // True when two URLs are on the same site (allowing www. or subdomain redirects on the same host).
 const sameSite = (a, b) => {
@@ -177,7 +194,7 @@ browser.webRequest.onBeforeRedirect.addListener((details) => {
   if (cleanedHop.get(tabId) === details.url) cleanedHop.set(tabId, details.redirectUrl);
 }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
 
-browser.menus.onClicked.addListener(async (info, tab) => {
+browser.menus?.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'copy-clean-link' || !info.linkUrl) return;
   if (!settings) await settingsReady;
   if (!settings.enabled) return;
@@ -218,6 +235,7 @@ function showCopyToast(title, detail) {
 }
 
 function updateMenu() {
+  if (!browser.menus) return;
   return browser.menus.remove('copy-clean-link').catch(() => {}).finally(() => {
     if (!settings.enabled || !settings.cleanLinkMenu) return;
     browser.menus.create({ id: 'copy-clean-link', title: 'Copy clean link', contexts: ['link'] }, () => void browser.runtime.lastError);
@@ -234,7 +252,7 @@ async function pageActivity(tabId, url, act) {
   if (isPaused(host)) return { paused: true, items };
   if (act === undefined) act = await readAct(tabId);
   if (act?.page && act.page === url && Array.isArray(act.notes)) items.push(`Link cleaned: ${act.notes.join('; ')}`);
-  if (onSite(Object.keys(settings.popupSites), host)) items.push('Pop-up remover is on');
+  if (onSite(settings.popupSites, host)) items.push('Pop-up remover is on');
   if (onSite(settings.chromeSites, host)) items.push('Pretending to be Chrome');
   return { paused: false, items };
 }
@@ -663,11 +681,18 @@ function tcSoon(windowId, ms = 120) {
 }
 
 // Every window: after a setting changed, the browser started, or the add-on was updated.
-// `everyTab`: also give content/tab-colour.js to every open page (turned on, a site turned back on, add-on
-// updated). Pages loaded after that get it from the registered script. Browser start skips it: the
-// registered script is already in every page loaded since.
-async function tcAll(everyTab = true) {
+// Only sites removed from an exclusion list can need a new script. A global enable or
+// update checks all pages (null). A colour preference change just repaints windows ([]).
+function tcReenabled(before, changes) {
+  return ['pausedSites', 'tabColourOffSites'].flatMap((key) => {
+    if (!(key in changes)) return [];
+    const next = new Set(changes[key] || []);
+    return before[key].filter((host) => validHost(host) && !next.has(host));
+  });
+}
+async function tcAll(hosts = null) {
   await settingsReady;
+  if (!browser.theme) return;
   const tabs = await browser.tabs.query({ active: true }).catch(() => []);
   for (const t of tabs) {
     if (!tcOnFor(t.url)) { tcApply(t.windowId, null); continue; }
@@ -675,20 +700,29 @@ async function tcAll(everyTab = true) {
   }
   if (!settings.enabled || !settings.tabColour) {
     // Turned off: also undo windows whose active tab isn't a normal page.
-    for (const w of await browser.windows.getAll().catch(() => [])) tcApply(w.id, null);
+    if (browser.windows) for (const w of await browser.windows.getAll().catch(() => [])) tcApply(w.id, null);
     return;
   }
-  const pages = everyTab ? await browser.tabs.query({ url: ['http://*/*', 'https://*/*'], discarded: false }).catch(() => []) : tabs;
-  for (const t of pages) if (tcOnFor(t.url)) tcEnsureScript(t);
+  if (hosts?.length === 0) return;
+  const url = hosts ? matchesFor(hosts) : ['http://*/*', 'https://*/*'];
+  const pages = await browser.tabs.query({ url, discarded: false }).catch(() => []);
+  await tcEnsureScripts(pages.filter((t) => tcOnFor(t.url)));
 }
 // Browser start and add-on updates: nothing to do (not even a reset) unless the feature is on.
-const tcAllIfOn = (everyTab) => settingsReady.then(() => settings.enabled && settings.tabColour && tcAll(everyTab));
+const tcAllIfOn = (everyTab) => settingsReady.then(() => settings.enabled && settings.tabColour && tcAll(everyTab ? null : []));
 
-async function tcEnsureScript(tab) {
-  if (!/^https?:/.test(tab.url) || tab.discarded) return;
-  const key = TC_KEY(tab.id);
-  if ((await browser.storage.session.get(key))[key]?.script) return;
-  browser.scripting.executeScript({ target: { tabId: tab.id }, files: ['content/tab-colour.js'] }).catch(() => {});
+async function tcEnsureScripts(pages) {
+  if (!pages.length) return;
+  const saved = await browser.storage.session.get(pages.map((t) => TC_KEY(t.id))).catch(() => ({}));
+  const missing = pages.filter((t) => !saved[TC_KEY(t.id)]?.script);
+  // Limit simultaneous injections on session restore. A tab may close while waiting.
+  await Promise.all(Array.from({ length: Math.min(4, missing.length) }, async () => {
+    while (missing.length) {
+      const tab = missing.pop();
+      if (!tcOnFor(tab.url)) continue;
+      await browser.scripting.executeScript({ target: { tabId: tab.id }, files: ['content/tab-colour.js'] }).catch(() => {});
+    }
+  }));
 }
 
 // From the page: something may look different at the top. There's no tabs.onActivated listener on purpose:
@@ -749,7 +783,7 @@ async function duplicateTabs() {
   if (!settings.dupBackground && target) await browser.tabs.update(target.id, { active: true });
 }
 
-browser.commands.onCommand.addListener((command) => {
+browser.commands?.onCommand.addListener((command) => {
   if (command === 'duplicate-tab') duplicateTabs().catch((e) => console.warn(e));
 });
 
@@ -780,6 +814,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     return settingsReady.then(async () => {
       const changes = Object.fromEntries(Object.entries(raw).filter(([k, v]) => JSON.stringify(settings[k]) !== JSON.stringify(v)));
       if (!Object.keys(changes).length) return true;
+      const reenabled = tcReenabled(settings, changes);
       pendingSiteSaves++;
       try {
         await browser.storage.local.set(changes);
@@ -791,7 +826,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       await applyAll(['sites']);
       if (BADGE_KEYS.some((k) => k in changes)) await updateAllBadges();
       if ('pausedSites' in changes) wakePopupTabs();
-      if (('pausedSites' in changes || 'tabColourOffSites' in changes) && settings.enabled && settings.tabColour) tcAll();
+      if (('pausedSites' in changes || 'tabColourOffSites' in changes) && settings.enabled && settings.tabColour) tcAll(reenabled);
       return true;
     });
   }
@@ -840,6 +875,7 @@ const BADGE_KEYS = ['enabled', 'popupSites', 'chromeSites', 'pausedSites'];
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   settingsReady.then(() => {
+    const before = { pausedSites: settings.pausedSites, tabColourOffSites: settings.tabColourOffSites };
     for (const [k, { newValue }] of Object.entries(changes)) settings[k] = newValue ?? MSF_DEFAULTS[k];
     const keys = Object.keys(changes);
     if (pendingSiteSaves > 0 && keys.length && keys.every((k) => SITE_KEYS.includes(k))) {
@@ -858,7 +894,9 @@ browser.storage.onChanged.addListener((changes, area) => {
     // (The popup's own site-list saves return above and run tcAll from saveSites.)
     // Tab colour off and staying off: nothing to recolour or reset, so no work on every window.
     const tcOn = 'tabColour' in changes || (settings.tabColour && (settings.enabled || 'enabled' in changes));
-    if (tcOn && [...TC_KEYS, 'pausedSites', 'tabColourOffSites'].some((k) => k in changes)) tcAll();
+    if (tcOn && [...TC_KEYS, 'pausedSites', 'tabColourOffSites'].some((k) => k in changes)) {
+      tcAll('enabled' in changes || 'tabColour' in changes ? null : tcReenabled(before, settings));
+    }
   });
 });
 
