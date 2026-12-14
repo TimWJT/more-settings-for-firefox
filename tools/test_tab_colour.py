@@ -70,6 +70,14 @@ def rgb(s):
 def near(a, b, tol=6):
     return all(abs(x - y) <= tol for x, y in zip(a, b))
 
+def bar_when(want, timeout=4):
+    """Toolbar colour once it is near `want`, or the last reading after `timeout` s (Firefox repaints late)."""
+    end = time.time() + timeout
+    while True:
+        bar = rgb(toolbar()[0])
+        if near(bar, want) or time.time() > end: return bar
+        time.sleep(0.2)
+
 def shot(name):
     with d.context(d.CONTEXT_CHROME):
         d.save_screenshot(os.path.join(OUT, f"tabcolour-{name}.png"))
@@ -122,7 +130,7 @@ try:
     bar = load("/meta"); check("site colour ignored unless ticked", near(bar, (255, 255, 255)), str(bar))
     ext_js("await browser.storage.local.set({tabColourSiteColour:true}); return 1"); time.sleep(1.2)
     select_web(); time.sleep(0.8)
-    bar = rgb(toolbar()[0]); check("site's own colour when ticked", near(bar, (0, 137, 123)), str(bar))
+    bar = bar_when((0, 137, 123)); check("site's own colour when ticked", near(bar, (0, 137, 123)), str(bar))
     ext_js("await browser.storage.local.set({tabColourSiteColour:false}); return 1"); time.sleep(1)
 
     bar = load("/toggle"); check("toggle page starts light", near(bar, (238, 238, 238)), str(bar))
